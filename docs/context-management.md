@@ -20,6 +20,14 @@ recent-tail percentage, or fixed prose-length quota. Configuring a larger window
 does not expand the provider's real capacity. Normal task generation keeps the
 selected output cap.
 
+Each field also has a **Use provider default** option. For the context window,
+OAW does not enforce a guessed window or trigger window-based local compaction;
+the endpoint enforces its actual limits. For maximum output, OAW does not send
+an output override for normal Agent replies. The adapter may supply its own
+default where the protocol requires a value. If the context window is still
+manual, OAW uses a local output reservation for accounting. It is not a provider
+output cap. Existing manual values are preserved so they can be re-enabled.
+
 Local accounting uses `cl100k_base` BPE data already bundled with LiteLLM, without
 runtime tokenizer downloads. It tokenizes rendered contents and instruction/tool
 configuration, rather than dividing UTF-8 bytes by a guessed constant. This is a

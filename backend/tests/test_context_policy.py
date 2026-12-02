@@ -106,6 +106,21 @@ def callback(model, session='native', agent='thinking_agent'):
 
 
 @pytest.mark.asyncio
+async def test_native_context_inherits_provider_limits_for_the_configured_model(tmp_path):
+    connection = dict(model='context-test', adapter='openai', use_provider_context_window=True,
+                      use_provider_max_output=True)
+    contexts = NativeContexts(tmp_path, connection, lambda _: None)
+    model = ScriptedModel()
+    wire = request(large_history() * 3)
+    contents = wire.contents.copy()
+    ctx = callback(model)
+    ctx._invocation_context.user_content = None
+    await contexts.before_model(ctx, wire)
+    assert wire.contents == contents and not model._summaries
+    assert wire.config.max_output_tokens is None
+
+
+@pytest.mark.asyncio
 async def test_native_contexts_are_isolated_and_checkpoint_survives_worker_restart(tmp_path):
     connection = dict(model='context-test', adapter='openai', context_window=8192, max_output_tokens=1024)
     contexts = NativeContexts(tmp_path, connection, lambda _: None)

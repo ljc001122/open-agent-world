@@ -12,7 +12,10 @@ package imports no backend services or model SDKs. `ContextBudget.for_model()`
 is an optional LiteLLM metadata fallback; configured model limits take priority.
 `AgentCapabilityProvider.resolve_model()` returns optional `context_window` and
 `max_output_tokens` on `RuntimeModelConnection`. They belong to the selected
-connection, not a fuzzy match on a model name.
+connection, not a fuzzy match on a model name. The corresponding
+`use_provider_context_window` and `use_provider_max_output` flags distinguish
+an explicit provider default from a legacy connection without catalog limits.
+For an explicit default, pass `None` for that limit to `ContextBudget.for_catalog()`.
 
 The policy reserves output and safety headroom, subtracts fixed instructions,
 the current task and tool schemas, then triggers at 85% of the remaining history
@@ -41,7 +44,7 @@ async with context_lock(context_key):
     prepared = await AdkRequestCompactor().prepare(
         llm_request,
         model=agent.canonical_model,
-        budget=ContextBudget(window, output, max_output=output),
+        budget=ContextBudget.for_catalog(window, output),
         checkpoint=saved,
         protected_contents=[current_task],  # Serialized ADK Content dictionaries.
     )

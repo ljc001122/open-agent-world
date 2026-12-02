@@ -154,6 +154,23 @@ def test_model_limit_api_defaults_and_updates(client):
     assert (saved["context_window"], saved["max_output_tokens"]) == (65536, 16384)
 
 
+@pytest.mark.parametrize("use_window,use_output", [(True, False), (False, True), (True, True)])
+def test_provider_default_limits_survive_save_with_manual_values_intact(client, use_window, use_output):
+    item = connection()
+    item["models"][0].update(context_window=4096, max_output_tokens=8192,
+                            use_provider_context_window=use_window, use_provider_max_output=use_output)
+    response = client.put("/api/settings/models", json=dict(revision=0, connections=[item], default_model="oaw:model:work"))
+    assert response.status_code == 200, response.text
+    saved = client.get("/api/settings/models").json()["connections"][0]["models"][0]
+    assert (saved["context_window"], saved["max_output_tokens"]) == (4096, 8192)
+    assert (saved["use_provider_context_window"], saved["use_provider_max_output"]) == (use_window, use_output)
+    store = ModelConnectionStore(client.app.state.services.llm_settings)
+    resolved = store.resolve_runtime("oaw:default")
+    assert (resolved.context_window, resolved.max_output_tokens) == (
+        None if use_window else 4096, None if use_output else 8192)
+    assert (resolved.use_provider_context_window, resolved.use_provider_max_output) == (use_window, use_output)
+
+
 def test_validation_never_echoes_secret_input(client):
     payload = dict(revision=0, connections=[connection()], default_model="missing")
     response = client.put("/api/settings/models", json=payload)

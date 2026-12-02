@@ -44,8 +44,11 @@ class NativeContexts:
             if adapter != 'legacy' and not configured.startswith(adapter + '/'):
                 configured = adapter + '/' + configured
             window, output = self.connection.get('context_window'), self.connection.get('max_output_tokens')
-            budget = (ContextBudget(window, output, max_output=output)
-                      if model.model == configured and window and output else ContextBudget.for_model(model.model))
+            has_catalog_limits = ((window is not None and output is not None)
+                or self.connection.get('use_provider_context_window')
+                or self.connection.get('use_provider_max_output'))
+            budget = (ContextBudget.for_catalog(window, output)
+                      if model.model == configured and has_catalog_limits else ContextBudget.for_model(model.model))
             protected = list(protected_contents)
             if invocation.user_content is not None:
                 protected.insert(0, invocation.user_content.model_dump(mode='json', exclude_none=True))

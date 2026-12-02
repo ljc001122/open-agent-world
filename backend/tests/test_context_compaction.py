@@ -130,6 +130,22 @@ async def test_private_delegation_context_does_not_replay_parent_conversation(se
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("use_window,use_output", [(True, False), (False, True), (True, True)])
+async def test_provider_defaults_control_actual_agent_requests(services, monkeypatch, use_window, use_output):
+    agent, _, _, session, model, runtime, config = await setup_context(services, monkeypatch)
+    draft = runtime.model_connections.read().model_dump()
+    draft["connections"][0]["models"][0].update(
+        use_provider_context_window=use_window, use_provider_max_output=use_output)
+    runtime.model_connections.save(CatalogEdit.model_validate(draft))
+    # Large enough to exceed the manual window, when that window is delegated.
+    prompt = "science " * 9000 if use_window else "Continue"
+    result = [e async for e in runtime.execute(config, invocation(services, agent.id, session.id), RuntimeInput(prompt))]
+    assert result[-1].run_status == "succeeded"
+    assert model._output_limits == [None if use_output else 1024]
+    assert not model._summaries
+
+
+@pytest.mark.asyncio
 async def test_saved_limits_drive_pressure_output_and_next_run_compaction(services, monkeypatch):
     agent, _, room, session, model, runtime, config = await setup_context(services, monkeypatch)
     add_history(services, room, session, count=30)
@@ -245,6 +261,8 @@ async def test_failure_and_cancellation_keep_checkpoint_and_clear_compacting(ser
         await task
     assert services.contexts.load(agent.id, session.id).contents == original
     assert services.contexts.statuses(room.id)[session.id][agent.id].state == "high"
+
+
 
 
 @pytest.mark.asyncio

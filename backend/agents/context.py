@@ -75,6 +75,20 @@ class ContextBudget:
     output: int
     known: bool = True
     max_output: int | None = None
+    use_provider_output: bool = False
+
+    @property
+    def request_output(self) -> int | None:
+        return None if self.use_provider_output else self.output
+
+    @classmethod
+    def for_catalog(cls, window: int | None, output: int | None) -> ContextBudget:
+        # A known window still needs a local reservation for context accounting.
+        # It is not sent to the provider as the answer's output limit.
+        resolved = PublicContextBudget.for_catalog(window, output)
+        return cls(window or 0, resolved.output, resolved.known, resolved.max_output,
+                   use_provider_output=resolved.use_provider_output)
+
 
     @property
     def input(self) -> int:
@@ -429,7 +443,7 @@ class ManagedContext(AdkContextCompactor):
             self._input_estimate = estimate([
                 item.model_dump(mode="json", exclude_none=True) for item in llm_request.contents]) + self.overhead
             if llm_request.config.max_output_tokens is None:
-                llm_request.config.max_output_tokens = self.budget.output
+                llm_request.config.max_output_tokens = self.budget.request_output
             return
         fixed = estimate([text_content(self.prompt)]) + self.overhead
         if window is None and self.budget.known and fixed > self.budget.input and self.tokens() > self.budget.input:
@@ -448,7 +462,7 @@ class ManagedContext(AdkContextCompactor):
                 self.agent_id, self.run_id, [message["id"] for message in pending])
         self._input_estimate = estimate(self.rendered()) + self.overhead
         if llm_request.config.max_output_tokens is None:
-            llm_request.config.max_output_tokens = self.budget.output
+            llm_request.config.max_output_tokens = self.budget.request_output
 
     async def reduce_final_request(self, request, *, protected=None, retain_protected=None):
         from copy import deepcopy

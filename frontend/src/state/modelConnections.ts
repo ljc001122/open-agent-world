@@ -2,10 +2,17 @@ import type { ModelSettings } from "./modelSettings";
 
 export const DEFAULT_CONTEXT_WINDOW = 128_000;
 export const DEFAULT_MAX_OUTPUT_TOKENS = 8192;
+export const NEW_MODEL_LIMITS = {
+  context_window: DEFAULT_CONTEXT_WINDOW,
+  max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
+  use_provider_context_window: true,
+  use_provider_max_output: true,
+};
 export interface ConfiguredModel {
   id: string; name: string; model_id: string; enabled: boolean;
   // Older catalog snapshots may not have these fields yet.
   context_window?: number; max_output_tokens?: number;
+  use_provider_context_window?: boolean; use_provider_max_output?: boolean;
   // Image input is opt-in because a model name alone is not reliable evidence.
   supports_images?: boolean;
 }

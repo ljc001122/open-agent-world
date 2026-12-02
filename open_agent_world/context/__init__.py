@@ -28,6 +28,16 @@ class ContextBudget:
     output: int
     known: bool = True
     max_output: int | None = None
+    use_provider_window: bool = False
+    use_provider_output: bool = False
+
+    @classmethod
+    def for_catalog(cls, window: int | None, output: int | None) -> ContextBudget:
+        # This reserve only sizes local working history and summary requests.
+        reserve = output if output is not None else min(8192, max(1, (window if window is not None else 65536) // 8))
+        return cls(window if window is not None else max(32768, reserve + 1), reserve,
+                   known=window is not None, max_output=output,
+                   use_provider_window=window is None, use_provider_output=output is None)
 
     def __post_init__(self):
         if (type(self.limit) is not int or type(self.output) is not int

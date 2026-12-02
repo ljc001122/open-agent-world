@@ -29,13 +29,16 @@ class ModelEntry(BaseModel):
     context_window: int = Field(default=DEFAULT_CONTEXT_WINDOW, strict=True, ge=1024, le=2_147_483_647)
     max_output_tokens: int = Field(default=DEFAULT_MAX_OUTPUT_TOKENS, strict=True, ge=1, le=2_147_483_646)
 
+    use_provider_context_window: bool = False
+    use_provider_max_output: bool = False
+
     # Providers and OpenAI-compatible proxies cannot be identified reliably
     # from a model name. This explicit declaration keeps image tools opt-in.
     supports_images: bool = False
 
     @model_validator(mode="after")
     def validate_limits(self):
-        if self.max_output_tokens >= self.context_window:
+        if not (self.use_provider_context_window or self.use_provider_max_output) and self.max_output_tokens >= self.context_window:
             raise ValueError("Maximum output tokens must be smaller than the context window.")
         return self
 
@@ -164,8 +167,8 @@ class ModelConnectionStore:
             return self._fernet(create=False).decrypt(previous["api_key_encrypted"].encode()).decode()
         raise ResourceValidationError("Enter an API key to connect to this service.")
 
-    def context_limits(self, reference: str) -> tuple[int, int] | None:
-        """Saved per-connection model limits, including defaults for older rows.
+    def context_limits(self, reference: str) -> tuple[int | None, int | None] | None:
+        """Per-connection overrides; None in a pair delegates that limit.
 
         Raw legacy runtime model strings have no catalog entry. Do not match
         them by model ID: two connections can host the same ID at different limits.
@@ -180,7 +183,8 @@ class ModelConnectionStore:
                 if MODEL_REF_PREFIX + model.id == reference:
                     if not connection.enabled or not model.enabled:
                         raise ResourceValidationError("Selected model or connection is disabled. Choose another model in Settings.")
-                    return model.context_window, model.max_output_tokens
+                    return (None if model.use_provider_context_window else model.context_window,
+                            None if model.use_provider_max_output else model.max_output_tokens)
         raise ResourceValidationError("Selected model connection is missing on this backend. Choose a model in Settings.")
 
     def save(self, edit: CatalogEdit):
@@ -285,7 +289,8 @@ class ModelConnectionStore:
         )
         window, output = self.context_limits(reference) or (None, None)
         return RuntimeModelConnection(adapter, model_id, base_url, api_key, supports_images=supports_images,
-                                      context_window=window, max_output_tokens=output)
+                                      context_window=window, max_output_tokens=output,
+                                      use_provider_context_window=window is None, use_provider_max_output=output is None)
 
 
 def _provider_environment_variable(adapter: str) -> str:

@@ -519,7 +519,7 @@ class GoogleAdkAgentRuntime(RuntimeProvider):
         limits = self.model_connections.context_limits(configured_model) if self.model_connections else None
         if limits is not None:
             window, output = limits
-            return ContextBudget(window, output, max_output=output)
+            return ContextBudget.for_catalog(window, output)
         return ContextBudget.for_model(resolved_model)
 
     def _adk_model(self, configured_model: str) -> Any:

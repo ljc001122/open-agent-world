@@ -3,7 +3,7 @@ import { t, useLocale } from "../i18n";
 import { Plus, Server, Star, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { ModelDiscovery } from './ModelDiscovery';
-import { availableModels, DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS, modelRef, type ModelCatalog, type ModelConnection } from "../state/modelConnections";
+import { availableModels, NEW_MODEL_LIMITS, DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS, modelRef, type ConfiguredModel, type ModelCatalog, type ModelConnection } from "../state/modelConnections";
 
 const presets = {
   openai: { name: "OpenAI", base_url: "https://api.openai.com/v1", auth_mode: "api_key" as const },
@@ -39,7 +39,7 @@ export function ModelConnectionsEditor({ value, onChange, saved, busy }: {
     const added: ModelConnection = { id, name: p.name, base_url: p.base_url,
       adapter: preset === "compatible" || preset === "local" ? "openai" : preset,
       auth_mode: p.auth_mode, enabled: true, api_key_configured: false,
-      models: preset === "typesafe" ? [{ id: crypto.randomUUID(), name: "Jev 1.13.0", model_id: "jev-1.13.0", enabled: true }] : [] };
+      models: preset === "typesafe" ? [{ id: crypto.randomUUID(), name: "Jev 1.13.0", model_id: "jev-1.13.0", enabled: true, ...NEW_MODEL_LIMITS }] : [] };
     onChange({ ...value, connections: [...value.connections, added] }); setSelected(id); setQuery("");
     reportInteraction({ type: "model-connection-selected" });
   };
@@ -119,11 +119,15 @@ export function ModelConnectionsEditor({ value, onChange, saved, busy }: {
         </div>
         <div data-tutorial="model-list">
         <ModelDiscovery connection={connection} onSelect={model => onChange({ ...value,
-          connections: value.connections.map(c => c.id === connection.id ? { ...c, models: [...c.models, { ...model, supports_images: false }] } : c),
+          connections: value.connections.map(c => c.id === connection.id ? { ...c, models: [...c.models, { ...NEW_MODEL_LIMITS, ...model, supports_images: false }] } : c),
           default_model: value.default_model ?? modelRef(model.id) })} />
-        <div className="connection-model-heading"><h4>{t("Models")}</h4><button type="button" className="secondary-button" disabled={connection.models.length >= 100} onClick={() => update({ models: [...connection.models, { id: crypto.randomUUID(), name: "", model_id: "", enabled: true, supports_images: false, context_window: DEFAULT_CONTEXT_WINDOW, max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS }] })}><Plus size={13} /> {t("Add model")}</button></div>
+        <div className="connection-model-heading"><h4>{t("Models")}</h4><button type="button" className="secondary-button" disabled={connection.models.length >= 100} onClick={() => update({ models: [...connection.models, { id: crypto.randomUUID(), name: "", model_id: "", enabled: true, supports_images: false, ...NEW_MODEL_LIMITS }] })}><Plus size={13} /> {t("Add model")}</button></div>
         {!connection.models.length && <p className="settings-description">{t("Add a model using the model ID supplied by your service.")}</p>}
-        {connection.models.map((model, index) => <div className="connection-model-row" key={model.id}>
+        {connection.models.map((model, index) => {
+          const updateModel = (patch: Partial<ConfiguredModel>) => update({
+            models: connection.models.map(m => m.id === model.id ? { ...m, ...patch } : m),
+          });
+          return <div className="connection-model-row" key={model.id}>
           <label className="field-label"><span>{t("Display name")}{value.default_model === modelRef(model.id) && <Star className="model-default-icon" size={12} role="img" aria-label={t("Default for new agents")}><title>{t("Default for new agents")}</title></Star>}</span><input aria-label={t("Model {v0} display name", { v0: String(index + 1) })} required maxLength={120} value={model.name}
             placeholder={t("Code assistant")} onChange={e => update({ models: connection.models.map(m => m.id === model.id ? { ...m, name: e.target.value } : m) })} /></label>
           <label className="field-label"><span>{t("Model ID")}</span><input aria-label={t("Model {v0} ID", { v0: String(index + 1) })} required maxLength={200} value={model.model_id}
@@ -137,18 +141,33 @@ export function ModelConnectionsEditor({ value, onChange, saved, busy }: {
           <details className="connection-model-limits" onInvalid={event => { event.currentTarget.open = true; }}>
             <summary>{t("Context & output limits")}</summary>
             <div className="connection-fields">
-              <label className="field-label"><span>{t("Context window (tokens)")}</span><input type="number" required min={1024} max={2147483647} step={1}
-                aria-label={t("Model {v0} context window", { v0: String(index + 1) })}
-                value={Number.isNaN(model.context_window) ? "" : model.context_window ?? DEFAULT_CONTEXT_WINDOW}
-                onChange={e => update({ models: connection.models.map(m => m.id === model.id ? { ...m, context_window: e.target.valueAsNumber } : m) })} /></label>
-              <label className="field-label"><span>{t("Maximum output (tokens)")}</span><input type="number" required min={1} step={1}
-                max={Number.isNaN(model.context_window) ? 2147483646 : (model.context_window ?? DEFAULT_CONTEXT_WINDOW) - 1}
-                aria-label={t("Model {v0} maximum output", { v0: String(index + 1) })}
-                value={Number.isNaN(model.max_output_tokens) ? "" : model.max_output_tokens ?? DEFAULT_MAX_OUTPUT_TOKENS}
-                onChange={e => update({ models: connection.models.map(m => m.id === model.id ? { ...m, max_output_tokens: e.target.valueAsNumber } : m) })} /></label>
+              <div>
+                <label className="field-label"><span>{t("Context window (tokens)")}</span><input type="number" required min={1024} max={2147483647} step={1}
+                  aria-label={t("Model {v0} context window", { v0: String(index + 1) })}
+                  disabled={model.use_provider_context_window}
+                  value={Number.isNaN(model.context_window) ? "" : model.context_window ?? DEFAULT_CONTEXT_WINDOW}
+                  onChange={e => updateModel({ context_window: e.target.valueAsNumber })} /></label>
+                <label className="settings-check"><input type="checkbox" checked={model.use_provider_context_window ?? false}
+                  aria-label={t("Model {v0} use provider context window", { v0: String(index + 1) })}
+                  onChange={e => updateModel({ use_provider_context_window: e.target.checked,
+                    ...(Number.isNaN(model.context_window) ? { context_window: DEFAULT_CONTEXT_WINDOW } : {}) })} />{t("Use provider default")}</label>
+              </div>
+              <div>
+                <label className="field-label"><span>{t("Maximum output (tokens)")}</span><input type="number" required min={1} step={1}
+                  max={model.use_provider_context_window || Number.isNaN(model.context_window) ? 2147483646 : (model.context_window ?? DEFAULT_CONTEXT_WINDOW) - 1}
+                  aria-label={t("Model {v0} maximum output", { v0: String(index + 1) })}
+                  disabled={model.use_provider_max_output}
+                  value={Number.isNaN(model.max_output_tokens) ? "" : model.max_output_tokens ?? DEFAULT_MAX_OUTPUT_TOKENS}
+                  onChange={e => updateModel({ max_output_tokens: e.target.valueAsNumber })} /></label>
+                <label className="settings-check"><input type="checkbox" checked={model.use_provider_max_output ?? false}
+                  aria-label={t("Model {v0} use provider maximum output", { v0: String(index + 1) })}
+                  onChange={e => updateModel({ use_provider_max_output: e.target.checked,
+                    ...(Number.isNaN(model.max_output_tokens) ? { max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS } : {}) })} />{t("Use provider default")}</label>
+              </div>
             </div>
           </details>
-        </div>)}
+        </div>;
+        })}
         </div>
       </div> : <div className="connection-empty"><Server size={32} /><h4>{t("Your models, your accounts")}</h4><p>{t("Add multiple accounts from the same provider, or connect your own service.")}</p></div>}
     </div>

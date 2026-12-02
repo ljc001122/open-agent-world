@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from . import ContextBudget, SUMMARY_INSTRUCTION, encoded, estimate, text_content, history_cut
@@ -29,7 +29,7 @@ async def reset_transient_session(sessions, **identity):
 class PreparedContext:
     contents: list[Content]
     checkpoint: dict[str, Any]
-    output_tokens: int
+    output_tokens: int | None
     estimated_tokens: int
     compacted: bool
 
@@ -73,11 +73,14 @@ class AdkRequestCompactor:
         if budget.max_output is not None:
             output = min(output, budget.max_output)
         # The caller's actual generation reservation participates in budgeting.
+        requested_output = None if budget.use_provider_output and request.config.max_output_tokens is None else output
         if output != budget.output:
-            budget = ContextBudget(budget.limit, output, budget.known, max(output, budget.max_output or output))
+            budget = replace(budget, output=output, max_output=max(output, budget.max_output or output),
+                             limit=max(budget.limit, output + 1) if not budget.known else budget.limit)
         wire = request.model_dump(mode='json', exclude_none=True)
         wire.pop('contents', None)
-        wire.setdefault('config', {})['max_output_tokens'] = output
+        if requested_output is not None:
+            wire.setdefault('config', {})['max_output_tokens'] = requested_output
         overhead = estimate(wire)
         fixed = estimate(render('', [])) + overhead
         size = estimate(render(summary, contents)) + overhead
@@ -85,7 +88,7 @@ class AdkRequestCompactor:
             raise RuntimeError("The current message or tool definitions exceed the model's safe input window; history has been retained.")
         compacted = False
         updated = dict(saved) if valid else {}
-        if (size >= budget.compaction(fixed).trigger
+        if (not budget.use_provider_window and size >= budget.compaction(fixed).trigger
                 and (budget.known or estimate([summary, contents]) > budget.input * .25)):
             if on_compacting is not None:
                 await on_compacting()
@@ -100,7 +103,7 @@ class AdkRequestCompactor:
         size = estimate(rendered) + overhead
         if budget.known and size >= budget.input:
             raise RuntimeError("Context remains too large after compaction; history has been retained.")
-        return PreparedContext(rendered, updated, output, size, compacted)
+        return PreparedContext(rendered, updated, requested_output, size, compacted)
 
 
 class AdkContextCompactor:

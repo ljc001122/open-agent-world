@@ -31,6 +31,8 @@ class RuntimeModelConnection:
     supports_images: bool = False
     context_window: int | None = None
     max_output_tokens: int | None = None
+    use_provider_context_window: bool = False
+    use_provider_max_output: bool = False
 
     @property
     def model(self) -> str:

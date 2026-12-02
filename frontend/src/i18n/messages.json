@@ -900,6 +900,8 @@
   "Group was not renamed": ["Group was not renamed", "分组重命名失败"],
   "Group was not deleted": ["Group was not deleted", "分组删除失败"],
   "Delete group {v0}? All its sessions and conversation history will be deleted.": ["Delete group {v0}? All its sessions and conversation history will be deleted.", "删除分组 {v0}？组内所有会话及聊天记录都会被删除。"],
+  "Model {v0} use provider context window": ["Model {v0} use provider context window", "模型 {v0} 的上下文窗口使用提供方默认值"],
+  "Model {v0} use provider maximum output": ["Model {v0} use provider maximum output", "模型 {v0} 的最大输出使用提供方默认值"],
   "Context & output limits": ["Context & output limits", "上下文与输出限制"],
   "Context window (tokens)": ["Context window (tokens)", "上下文窗口上限（tokens）"],
   "Maximum output (tokens)": ["Maximum output (tokens)", "最大输出（tokens）"],

@@ -110,6 +110,42 @@ describe("Application settings", () => {
     expect(save.mock.calls[0][0].connections[0].models[0]).toMatchObject({ context_window: 1000000, max_output_tokens: 16384 });
   });
 
+  it("saves provider default independently and keeps the manual values", async () => {
+    const save = vi.spyOn(worldApi, "saveModelConnections").mockImplementation(async draft => {
+      vi.mocked(worldApi.getModelConnections).mockResolvedValue(draft);
+      return draft;
+    });
+    render(<SettingsPanel />);
+    const windowInput = await screen.findByLabelText("Model 1 context window") as HTMLInputElement;
+    const outputInput = screen.getByLabelText("Model 1 maximum output") as HTMLInputElement;
+    fireEvent.click(screen.getByText("Context & output limits"));
+    fireEvent.change(windowInput, { target: { value: "256000" } });
+    fireEvent.change(outputInput, { target: { value: "81920" } });
+    fireEvent.click(screen.getByLabelText("Model 1 use provider context window"));
+    expect(windowInput.disabled).toBe(true);
+    expect(windowInput.value).toBe("256000");
+    expect(outputInput.disabled).toBe(false);
+    fireEvent.click(screen.getByLabelText("Model 1 use provider maximum output"));
+    expect(outputInput.disabled).toBe(true);
+    expect(outputInput.value).toBe("81920");
+    fireEvent.click(screen.getByRole("button", { name: "Save settings" }));
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(useWorldStore.getState().settingsOpen).toBe(false));
+    expect(save.mock.calls[0][0].connections[0].models[0]).toMatchObject({
+      context_window: 256000, max_output_tokens: 81920,
+      use_provider_context_window: true, use_provider_max_output: true,
+    });
+    useWorldStore.setState({ settingsOpen: true });
+    await screen.findByLabelText("Model 1 context window");
+    await waitFor(() => expect(screen.getByLabelText("Model 1 use provider context window")).toHaveProperty("checked", true));
+    expect(screen.getByLabelText("Model 1 context window")).toMatchObject({ disabled: true, value: "256000" });
+    expect(screen.getByLabelText("Model 1 maximum output")).toMatchObject({ disabled: true, value: "81920" });
+    fireEvent.click(screen.getByLabelText("Model 1 use provider context window"));
+    fireEvent.click(screen.getByLabelText("Model 1 use provider maximum output"));
+    expect(screen.getByLabelText("Model 1 context window")).toMatchObject({ disabled: false, value: "256000" });
+    expect(screen.getByLabelText("Model 1 maximum output")).toMatchObject({ disabled: false, value: "81920" });
+  });
+
   it("allows clearing numeric drafts and reveals invalid limits", async () => {
     render(<SettingsPanel />);
     const windowInput = await screen.findByLabelText("Model 1 context window") as HTMLInputElement;
