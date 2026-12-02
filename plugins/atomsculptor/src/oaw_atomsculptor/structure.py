@@ -231,3 +231,15 @@ def summary(value: dict) -> dict:
         "source_name": document.source_name,
         "interface_candidate_count": len(document.interface_candidates),
     }
+
+
+def readback_document_contract():
+    """Compact model-facing shape of the canonical staged document, not a receipt."""
+    return {"format_version": StructureDocument.model_fields["format_version"].default,
+            "document_fields": list(StructureDocument.model_fields),
+            "atoms": {"shape": "flat list of atom objects", "fields": list(Atom.model_fields),
+                      "coordinates": "x/y/z in angstrom"},
+            "cell": "null or three Cartesian row vectors (3x3 array), not a lattice object",
+            "pbc": "three booleans in cell-vector order",
+            "revision": "Not a document field. Read it from the native import/stage/inspect receipt.",
+            "geometry_reader": "ase.io.read(sys.argv[2]); the native converter already handles the document"}

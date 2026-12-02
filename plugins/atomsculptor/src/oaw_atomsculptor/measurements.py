@@ -81,6 +81,11 @@ class ArtifactLayout(Contract):
     subsets: Annotated[dict[Name, Name], Field(max_length=8)] = Field(default_factory=dict,
         description="Producer-declared subset -> parent dataset names, not a host-verified membership test.")
 
+    @field_validator("format", mode="before")
+    @classmethod
+    def extxyz_format(cls, value):
+        return "xyz" if value == "extxyz" else value
+
     @model_validator(mode="after")
     def primary_name(self):
         if self.format == "npy" and self.primary_dataset not in {None, "array"}:
@@ -158,10 +163,10 @@ class Measurement(Contract):
     kind: Literal["baseline", "candidate", "diagnostic"] | None = None
     objective: Objective | None = None
     measurement_revision: Name | None = None
-    constraints: Annotated[list[Constraint], Field(max_length=12)] = Field(default_factory=list)
-    coverage: Annotated[dict[Name, Count], Field(max_length=12)] = Field(default_factory=dict,
+    constraints: list[Constraint] = Field(default_factory=list)
+    coverage: Annotated[dict[Name, Count], Field(max_length=128)] = Field(default_factory=dict,
         description="Flat region -> integer sample count. A zero blocks checks that reference this region, not unrelated checks. Put parameters or nested statistics in values, not coverage.")
-    artifacts: Annotated[list[Artifact], Field(max_length=8)] = Field(default_factory=list)
+    artifacts: list[Artifact] = Field(default_factory=list)
     assumption_invalid: bool = False
     contradiction: Annotated[str, Field(max_length=1200)] = ""
     values: dict[str, Any] = Field(default_factory=dict, description="Ordinary measured values; not acceptance evidence. " + DATA_DESCRIPTION)
@@ -189,9 +194,15 @@ class Measurement(Contract):
         for key, values in (("constraint name", [c.name for c in self.constraints]), ("artifact path", [a.path for a in self.artifacts])):
             if len(values) != len(set(values)):
                 raise ValueError(f"duplicate {key}")
-        for c in self.constraints:
-            if any(region not in self.coverage for region in c.regions):
-                raise ValueError(f"constraint {c.name}: regions must name coverage keys")
+        unknown_regions = []
+        for index, check in enumerate(self.constraints):
+            for region_index, region in enumerate(check.regions):
+                if region not in self.coverage:
+                    unknown_regions.append({"type": "value_error",
+                        "loc": ("constraints", index, "regions", region_index), "input": region,
+                        "ctx": {"error": ValueError("regions must name coverage keys")}})
+        if unknown_regions:
+            raise ValidationError.from_exception_data(type(self).__name__, unknown_regions)
         return self
 
 
@@ -201,7 +212,8 @@ def measurement_contract(*, include_schema=True):
         "coverage": {"inspected_entries": 4},
         "constraints": [{"name": "example_requirement", "passed": False,
             "reason": "Illustrative failed verdict; replace with actual executed measurements.",
-            "regions": ["inspected_entries"], "check_ids": ["<HOST build requirement ID>"]}],
+            "regions": ["inspected_entries"], "check_ids": ["<HOST build requirement ID>"],
+            "controls": [{"name": "known_failure_detected", "passed": True}]}],
         "artifacts": [{"path": "candidate.npz", "units": "angstrom", "components": {"component_a": 4},
             "frame": {"origin": [0, 0, 0], "axes": [[1, 0, 0], [0, 1, 0], [0, 0, 1]]},
             "layout": {"format": "npz", "primary_dataset": "positions"}}]})
@@ -214,6 +226,11 @@ def measurement_contract(*, include_schema=True):
                 "actual HOST check_ids and inspected coverage. File/document delivery also needs the actual saved file "
                 "in artifacts and structure_path when advancing. The example is a shape illustration, not a verdict, "
                 "coordinate frame or requirement ID to copy; preserve actual failures and independent validation.",
+            "field_shapes": {
+                "constraints.regions": "Use exact keys from coverage for the populations actually inspected.",
+                "constraints.controls": "Optional list of named control verdicts, each with name, passed and optional reason.",
+                "artifacts.layout": "Use format, optional primary_dataset and optional subsets. Store trajectory frame counts in values.",
+            },
             "data_limits": DATA_LIMITS.copy(),
             "encoding": 'Print ONE line: OAW_MEASUREMENTS {"oaw_measurements": <schema object>}. A marked bare object is also accepted.',
             "example": {"oaw_measurements": {"schema_version": 1, "kind": "diagnostic",
@@ -310,15 +327,28 @@ def parse_measurements(stdout):
             for error in exc.errors(include_url=False)[:8]:
                 bounded = error.get("ctx", {}).get("error")
                 location = (*error["loc"], *bounded.path) if isinstance(bounded, BoundedDataError) else error["loc"]
+                action = "Repair only this producer field using HOST measurement_contract. Save oversized diagnostics as artifacts."
+                if len(location) >= 3 and location[0] == "constraints":
+                    if location[2] == "regions":
+                        action = ("Use exact keys from coverage for the actual tested populations. "
+                                  "If the count was never measured, collect it before claiming coverage.")
+                    elif location[2] == "controls":
+                        action = "Use a list of control records with name, passed and optional reason. Preserve each actual verdict."
+                elif len(location) >= 3 and location[0] == "artifacts" and location[2] == "layout":
+                    action = ("Layout accepts format, primary_dataset and subsets. subsets is an object mapping subset names "
+                              "to parent dataset names, e.g. {\"surface\": \"atoms\"}, not a list. "
+                              "Move measured quantities such as frame counts to values.")
                 issues.append({"code":"measurement_contract",
                     "field":"oaw_measurements"+"".join(f"[{p}]" if isinstance(p,int) else "."+p for p in location),
                     "pointer":"/oaw_measurements"+"".join("/"+str(p).replace("~", "~0").replace("/", "~1") for p in location),
                     "message":error["msg"],
                     "actual_type":bounded.actual_type if isinstance(bounded, BoundedDataError) else type(error.get("input")).__name__,
                     **(bounded.details if isinstance(bounded, BoundedDataError) else {}),
-                    "next_action":"Repair only this producer field using HOST measurement_contract. Keep bounded nested data; save oversized diagnostics as artifacts, not long JSON strings. Do not replan the science or invent a metric."})
+                    "next_action": action})
             if report_file and issues:
                 issues[0]["saved_report_file"] = report_file
+                issues[0]["next_action"] += (" Use this saved report with the modelling_io.report_reuse branch "
+                                              "to correct the envelope without repeating the calculation.")
             return None,issues
         except (ValueError,TypeError,AttributeError,OverflowError,RecursionError) as exc:
             return None,[{"code":"measurement_contract","field":"oaw_measurements","message":str(exc),

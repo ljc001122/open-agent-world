@@ -1,7 +1,7 @@
 ---
 name: surface_builder
 description: Build a surface slab (Miller indices, layers, vacuum) from a bulk crystal, optionally first symmetrizing to the conventional cell.
-when_to_use: Use to construct an arbitrary (hkl) slab from a bulk structure. Read the `surface_creation` skill for picking Miller indices, layer count, and vacuum thickness; read `surface_defect_creation` / `surface_adsorption` for follow-on steps.
+when_to_use: Use to construct an arbitrary (hkl) slab from a bulk structure. Consult `surface_creation` when the Miller basis, layer count, or vacuum needs a design decision. Use defect or adsorption guidance when those operations are requested.
 entry: scripts/surface_builder.py
 ---
 

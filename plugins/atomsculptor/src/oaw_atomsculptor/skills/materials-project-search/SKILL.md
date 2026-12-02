@@ -53,10 +53,11 @@ claiming that a memorized material ID or lattice parameter was fetched live.
    - Check atom count and positions
    - Save in desired format (CIF, XYZ, POSCAR)
 
-5. **Handle API failures (if applicable)**
-   - If MP API is unavailable, report that no live MP result was obtained.
-     A separate manual build needs user authorization and a cited parameter
-     source; it is not a substitute MP search result.
+5. **Handle unavailable or empty lookups**
+   - If the API is unavailable or the search is empty, report which occurred.
+     If the request allows manual construction, proceed with cited parameters
+     and label the result as constructed. Ask before substituting for a
+     required database record or changing a specified polymorph.
 
 ## Key Considerations
 
@@ -89,14 +90,13 @@ claiming that a memorized material ID or lattice parameter was fetched live.
 1. **API connection failure**
    - Symptom: Cannot connect to Materials Project
    - Cause: Network issues, proxy errors, API downtime
-   - Fix: Report the unavailable lookup; if appropriate, request a separate
-     manual-build workflow with sourced parameters.
+   - Fix: Report the unavailable lookup and apply the fallback in step 5.
    - Example: BCC Fe with a=2.866 Å, space group Im-3m
 
 2. **Non-existent crystal structure**
    - Symptom: Search returns no results
    - Cause: Searching for structure that doesn't exist in nature
-   - Fix: Use closest polymorph or build manually
+   - Fix: Report the empty search and apply step 5 before substituting a structure.
    - Example: "hcp SiO2" doesn't exist; use hexagonal β-quartz
 
 3. **Multiple candidates match search**

@@ -19,6 +19,13 @@ When the staged AtomSculptor Builder exposes it, prefer `validate_modelling_arti
 skill, structure_path, checks)` for a saved HOST artifact. It
 uses this same authorized inspector, waits for native receipts; it does not
 import or advance any stage.
+`expected_symbol` means every atom must be that single element; omit it for
+mixed compositions. `min_vacuum` measures the margin to both cell faces on each
+nonperiodic axis, not total vacuum thickness. For requested periodic boundaries,
+pass `--expected-pbc TTT` (all axes) or e.g. `--expected-pbc "TT*"`
+(first two cell vectors periodic, third unspecified). Keep these conventions explicit
+when reporting which user requirements were actually checked.
+
 
 Preserve component identity as actual per-atom label arrays in NPZ/extxyz;
 `Artifact.components` records counts rather than membership. `read_structure`
@@ -176,5 +183,51 @@ to write a canonical JSON file in the Sandbox, then call
 `import_atom_structure_file` with that path and a freshly inspected Structure
 revision. These two OAW tools check both Structure and Sandbox permissions and
 return only file metadata and document summary to the model.
-After import, call `inspect_atom_structure` again and confirm revision and
-atom count before claiming that the requested document changed.
+For staged delivery, a successful `run_delivery_step` receipt already records
+validation, conversion, import and read-back for the delivered file and target.
+Reuse the steps it confirms for the same file, checks and revision. Recheck only
+evidence affected by a subsequent change or a failed or unconfirmed step.
+For a manual import, call `inspect_atom_structure` to confirm the new revision
+and available atom count. Describe file validation and document confirmation
+within their actual scopes.
+
+
+When saving custom per-atom labels through the modelling helper, keep canonical
+Atoms symbols/numbers for chemistry. ExtXYZ names such as species and pos are
+reserved aliases. Use whitespace-free label IDs; retain long descriptions in a
+declared NPZ/JSON artifact. The helper checks this before writing, and still
+verifies geometry and arrays on read-back. A periodic duplicate can fail validation
+early with an overlap_witness; remaining distances/coordination are then unmeasured.
+
+The existing from_atomsculptor_document/to_atomsculptor_document bridge already
+encodes and decodes document labels and layer IDs, including spaces and empty
+labels. Continue using that bridge for document text; its encoded arrays also
+round-trip through write_extxyz. Do not invent a second text encoding.
+
+### Custom checks after delivery
+
+`run_delivery_step` stages the actual imported revision and supplies its JSON path
+as `sys.argv[1]` to `readback_script`. With the authorized Skill runner it also
+converts that revision through `from_atomsculptor_document` and supplies the
+canonical extxyz path as `sys.argv[2]`. Read that file with `ase.io.read`; reuse
+ASE neighbor routines for periodic geometry instead of hand-writing coordinate
+parsers or lattice-image translations. Native validation and revision receipts
+remain available; add only scientific checks requested beyond those receipts.
+Print one JSON object: `{"checks": {"requested_condition": true}, "values": {"measured": 1.2}}`.
+All checks must be booleans; observations and unavailable optional values belong
+in `values`. A failed check can be repaired and rerun on the same revision.
+
+
+The staged JSON is a StructureDocument, not an import/inspection receipt. Its
+`atoms` is a flat list of objects with `id`, `symbol`, `x`, `y`, `z` and layer
+information; `cell` is null or a 3×3 array of Cartesian row vectors, and `pbc`
+is three booleans. `format_version` is the document format, not its revision.
+**The file has no required `revision` field**; use native tool receipts for it.
+For optional document-specific checks, `references/document-contract.json` is
+generated from the canonical model. Geometry should normally use the existing
+`argv[2]` ASE bridge above. Do not import backend Python models in the Sandbox.
+
+For JSON output, HOST `modelling_io.emit_checks(checks=..., values=...)` converts
+NumPy booleans, scalars and arrays using the same serializer as modelling reports.
+It preserves false verdicts and rejects non-boolean checks or nonfinite JSON;
+`emit_measurements` uses a different envelope and is not a checker-output substitute.

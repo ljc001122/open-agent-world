@@ -10,8 +10,44 @@ import math
 from collections import Counter
 from typing import Literal, get_args
 
-VALIDATOR_VERSION = "2"
+VALIDATOR_VERSION = "3"
 DistanceMode = Literal["auto", "finite", "periodic"]
+
+
+def _periodic_duplicate(positions, cell, pbc, min_distance):
+    """Find a verified overlap witness before allocating dense neighbor arrays.
+
+    Fractional rounding only proposes pairs. Cartesian distance verifies every
+    witness, so large/skew cells cannot turn a rounded key into a false failure.
+    This is an early rejection, not a complete nearest-distance measurement.
+    """
+    if min_distance <= 0 or len(positions) < 2:
+        return None
+    import numpy as np
+    from ase import Atoms
+    atoms = Atoms(positions=positions, cell=cell, pbc=pbc)
+    scaled = atoms.get_scaled_positions(wrap=False)
+    for axis, periodic in enumerate(pbc):
+        if periodic:
+            scaled[:, axis] %= 1
+    keys = scaled.copy()
+    for axis, periodic in enumerate(pbc):
+        if periodic:
+            keys[np.isclose(keys[:, axis], 1, atol=1e-10, rtol=0), axis] = 0
+    seen = {}
+    for index, row in enumerate(keys):
+        key = tuple(np.round(row, 10))
+        if key in seen:
+            other = seen[key]
+            delta = scaled[index] - scaled[other]
+            delta[np.asarray(pbc, dtype=bool)] -= np.rint(delta[np.asarray(pbc, dtype=bool)])
+            distance = float(np.linalg.norm(delta @ atoms.cell.array))
+            if distance < min_distance:
+                return {"indices": [other, index], "distance_angstrom": distance,
+                        "threshold_angstrom": min_distance}
+        else:
+            seen[key] = index
+    return None
 
 
 def _neighbors(positions, cell, pbc, cutoff, periodic):
@@ -80,7 +116,7 @@ def measure_structure(symbols, positions, cell, pbc, *, expected_count=None,
                       expected_symbol=None, min_vacuum=None, min_distance=0.1,
                       nonperiodic=False, nearest_neighbor_min=None, nearest_neighbor_max=None,
                       connectivity_cutoff=None, require_connected=False, region_checks=None,
-                      distance_mode: DistanceMode = "auto"):
+                      distance_mode: DistanceMode = "auto", expected_pbc=None):
     errors = []
     if (not positions or len(positions) != len(symbols) or
         any(len(row) != 3 or not all(math.isfinite(x) for x in row) for row in positions)):
@@ -97,6 +133,12 @@ def measure_structure(symbols, positions, cell, pbc, *, expected_count=None,
         errors.append(f"Expected only {expected_symbol}")
     if len(pbc) != 3:
         return {"passed": False, "error": "Three PBC flags are required"}
+    if expected_pbc is not None:
+        if not isinstance(expected_pbc, str) or len(expected_pbc) != 3 or any(c not in "TF*" for c in expected_pbc):
+            return {"passed": False, "error": "expected_pbc needs three cell-axis flags: T, F or * (unspecified)"}
+        for axis, expected, actual in zip("abc", expected_pbc, pbc):
+            if expected != "*" and bool(actual) != (expected == "T"):
+                errors.append(f"Cell axis {axis} expected PBC {expected}, found {bool(actual)}")
     if distance_mode not in get_args(DistanceMode):
         return {"passed": False, "error": "distance_mode must be one of: " + ", ".join(get_args(DistanceMode))}
     periodic = any(pbc) if distance_mode == "auto" else distance_mode == "periodic"
@@ -120,6 +162,17 @@ def measure_structure(symbols, positions, cell, pbc, *, expected_count=None,
     backend = "python_pairs"
     if periodic or n > 5000:
         try:
+            overlap = _periodic_duplicate(positions, cell, pbc, min_distance) if periodic else None
+            if overlap is not None:
+                errors.append("Periodic atom rows overlap: indices " + str(overlap["indices"]) +
+                              f" at {overlap['distance_angstrom']:.6g} Å")
+                return _report({"atom_count": n, "elements": dict(Counter(symbols)), "pbc": list(pbc),
+                    "validator_version": VALIDATOR_VERSION, "validation_scope": "periodic_cell_geometry",
+                    "distance_mode": distance_mode, "distance_backend": "periodic_overlap_witness",
+                    "overlap_detected": True, "overlap_witness": overlap,
+                    "minimum_pair_distance_angstrom": None, "nearest_neighbor_angstrom": None,
+                    "coordination_counts": None, "connected_components": None,
+                    "remaining_measurements": "Not computed after a verified overlap; the witness is not a global minimum."}, errors)
             nearest, edges, backend = _neighbors(positions, cell, pbc, connectivity_cutoff, periodic)
         except ImportError as exc:
             return {"passed": False, "validation_status": "unsupported",
@@ -197,7 +250,7 @@ def measure_structure(symbols, positions, cell, pbc, *, expected_count=None,
         "cell_convention": "Cell origin is (0,0,0); opposite faces are defined by the cell vectors. Margins are signed distances from actual coordinates to each face.",
         "acceptance_thresholds": {"expected_count": expected_count, "expected_symbol": expected_symbol,
                    "min_vacuum": min_vacuum, "min_distance": min_distance,
-                   "nonperiodic": nonperiodic, "nearest_neighbor_min": nearest_neighbor_min,
+                   "nonperiodic": nonperiodic, "expected_pbc": expected_pbc, "nearest_neighbor_min": nearest_neighbor_min,
                    "nearest_neighbor_max": nearest_neighbor_max, "connectivity_cutoff": connectivity_cutoff,
                    "require_connected": require_connected, "distance_mode": distance_mode},
     }

@@ -1,7 +1,7 @@
 ---
 name: interface_builder
 description: Build a coherent lattice-matched interface between two bulk structures using the pymatgen ZSL algorithm.
-when_to_use: Use to create a strain-matched film/substrate interface from two bulk crystals. Read the `interface_building` skill first for tolerance tuning, gap sizing, and termination considerations.
+when_to_use: Use to create a strain-matched film/substrate interface from two bulk crystals. Consult the `interface_building` Skill when tolerances, gap, termination, or candidate selection need a design decision.
 entry: scripts/interface_builder.py
 ---
 
@@ -11,11 +11,12 @@ Read this Skill from a connected OAW Skill card, then run its bundled script
 with `run_skill_script` in an independently authorized Sandbox. The commands
 below illustrate CLI arguments, not a host-side `build_interface` tool. The
 script writes candidate files; use a fresh Atom Structure revision and
-`record_interface_candidates` for a structured candidate workflow. Do not
-import a candidate into the open Structure without an explicit selection.
-Registration stores an unverified draft, not a scientific pass. Before importing
-the selected saved file, independently validate it through structure_inspect and
-convert that same file to the document format. Geometry/strain metadata alone do
+`record_interface_candidates` for a structured candidate workflow. A request
+for a candidate list can end with the registered drafts. If the request asks
+for a final Structure and delegates selection, apply its criteria and record
+the selected candidate and reason. Registration stores an unverified draft.
+Before importing the selected file, use the validation and file bridge in
+`structure_inspect` for that exact file. Geometry/strain metadata alone do
 not establish physical stability; use task-specific checks and explicit physics.
 
 ```bash

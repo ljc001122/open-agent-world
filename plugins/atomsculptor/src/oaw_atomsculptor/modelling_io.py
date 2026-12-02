@@ -27,6 +27,16 @@ def _json_value(value):
     return value
 
 
+def emit_checks(*, checks, values=None):
+    """Print the read-back checker envelope, converting NumPy values without changing verdicts."""
+    result = _json_value({"checks": checks, "values": {} if values is None else values})
+    if (not isinstance(result["checks"], dict) or not result["checks"]
+            or any(not isinstance(k, str) or not isinstance(v, bool) for k, v in result["checks"].items())
+            or not isinstance(result["values"], dict)):
+        raise ValueError("checks must be a nonempty mapping of names to booleans; observations belong in values")
+    print(json.dumps(result, ensure_ascii=False, allow_nan=False))
+
+
 def project_diagnostics(record, *, source="native execution stdout"):
     """Bound diagnostics/prose, never verdicts, check IDs, coverage or objectives.
 
@@ -197,7 +207,11 @@ def load_inputs(argv=None):
     manifests = [args[i+1] for i, v in enumerate(args[:-1]) if v == "--oaw-input-manifest"]
     if (args and args[-1] == "--oaw-input-manifest") or len(manifests) > 1:
         raise ValueError("Expected one --oaw-input-manifest PATH")
-    return HostInputs(json.loads(Path(manifests[0]).read_text(encoding="utf-8")) if manifests else [])
+    result = HostInputs(json.loads(Path(manifests[0]).read_text(encoding="utf-8")) if manifests else [])
+    if argv is None and manifests:
+        index = sys.argv.index("--oaw-input-manifest")
+        del sys.argv[index:index + 2]  # Keep script argparse limited to its own options.
+    return result
 
 
 def transform_points(points, source_frame, target_frame):
@@ -238,6 +252,18 @@ def write_extxyz(path, atoms):
     """Use ASE's standard serializer and prove file round-trip, not geometry acceptance."""
     import numpy as np
     from ase.io import read
+    from ase.io.extxyz import REV_PROPERTY_NAME_MAP
+    for name, value in atoms.arrays.items():
+        canonical = REV_PROPERTY_NAME_MAP.get(name)
+        if canonical is not None and canonical != name:
+            raise ValueError(f"ExtXYZ array {name!r} is a reserved alias for {canonical!r}. "
+                             "Use the canonical Atoms field for element/position data and a distinct custom label name. No file was written.")
+        if value.dtype.kind in "USO":
+            invalid = next((str(item) for item in value.flat if isinstance(item, (str, bytes)) and
+                            (not str(item) or any(char.isspace() for char in str(item)))), None)
+            if invalid is not None:
+                raise ValueError(f"ExtXYZ array {name!r} has a label that cannot round-trip: {invalid[:100]!r}. "
+                                 "Use nonempty whitespace-free label IDs; retain full text in a declared NPZ/JSON artifact. No file was written.")
     target = Path(path)
     if not target.resolve().is_relative_to(Path.cwd().resolve()):
         raise ValueError("Structure output must stay inside the Sandbox workspace")

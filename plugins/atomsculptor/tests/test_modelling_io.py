@@ -1,5 +1,4 @@
 """Sandbox support code reads saved identities and serializes the existing host contract."""
-import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -8,6 +7,7 @@ import sys
 import pytest
 from oaw_atomsculptor import modelling_io as io
 from oaw_atomsculptor.measurements import parse_measurements
+import hashlib
 
 
 def test_manifest_optional_and_path_indexed_reads_current_bytes(tmp_path, monkeypatch):
@@ -215,3 +215,64 @@ def test_relaxation_reports_unconverged_and_rejects_invalid_region_or_physics():
     atoms.positions[1, 0] = float('nan')
     with pytest.raises(ValueError, match='nonfinite'):
         io.relax_structure(atoms, **args)
+
+
+def test_measurement_repair_uses_saved_report_and_exact_region_pointer(tmp_path, monkeypatch, capsys):
+    import json
+
+    monkeypatch.chdir(tmp_path)
+    io.emit_measurements(
+        constraints=[io.constraint("check", False, regions=["typo"])],
+        coverage={"observed": 2}, values={"energy": 1.25}, report_path="report.json",
+    )
+    report, issues = parse_measurements(capsys.readouterr().out)
+    assert report is None
+    issue, = issues
+    assert issue["pointer"] == "/oaw_measurements/constraints/0/regions/0"
+    assert issue["saved_report_file"] == "report.json"
+    assert "without repeating the calculation" in issue["next_action"]
+
+    saved = json.loads((tmp_path / issue["saved_report_file"]).read_text())["oaw_measurements"]
+    saved["constraints"][0]["regions"] = ["observed"]
+    io.emit_measurements(**saved, report_path="report.json")
+    repaired, issues = parse_measurements(capsys.readouterr().out)
+    assert not issues and repaired["values"]["energy"] == 1.25
+    assert repaired["constraints"][0]["passed"] is False
+
+
+@pytest.mark.parametrize('name,labels,message', [
+    ('species', ['Cu', 'Au'], 'reserved alias'),
+    ('site_label', ['Cu 1a (0,0,0)', 'Au 1b'], 'cannot round-trip'),
+    ('site_label', ['', 'Au'], 'cannot round-trip')])
+def test_extxyz_unsupported_labels_fail_before_overwriting_saved_file(tmp_path, monkeypatch, name, labels, message):
+    import numpy as np
+    from ase import Atoms
+    monkeypatch.chdir(tmp_path)
+    Path('saved.extxyz').write_text('preserved previous structure')
+    atoms = Atoms('CuAu', positions=[[0,0,0],[2,0,0]])
+    atoms.new_array(name, np.array(labels))
+    with pytest.raises(ValueError, match=message):
+        io.write_extxyz('saved.extxyz', atoms)
+    assert Path('saved.extxyz').read_text() == 'preserved previous structure'
+    assert atoms.arrays[name].tolist() == labels
+
+
+def test_extxyz_supported_label_ids_keep_exact_roundtrip(tmp_path, monkeypatch):
+    import numpy as np
+    from ase import Atoms
+    from ase.io import read
+    monkeypatch.chdir(tmp_path)
+    atoms = Atoms('TiO', positions=[[0,0,0],[2,0,0]])
+    atoms.new_array('site_label', np.array(['Ti_2a', 'O_4f']))
+    assert io.write_extxyz('saved.extxyz', atoms)['round_trip']
+    assert read('saved.extxyz').arrays['site_label'].tolist() == ['Ti_2a', 'O_4f']
+
+
+def test_input_helper_consumes_only_owned_flag_before_script_argparse(tmp_path, monkeypatch):
+    import argparse
+    monkeypatch.chdir(tmp_path)
+    (tmp_path/'manifest.json').write_text('[]')
+    monkeypatch.setattr(sys, 'argv', ['step.py', '--samples', '4', '--oaw-input-manifest', 'manifest.json'])
+    assert io.load_inputs().entries == {}
+    parser = argparse.ArgumentParser(); parser.add_argument('--samples', type=int)
+    assert parser.parse_args().samples == 4

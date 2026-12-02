@@ -1,24 +1,27 @@
 ---
 name: surface_adsorption
 description: "Recipe for placing adsorbates on surfaces: site selection, height, orientation, periodic-image clearance."
-when_to_use: Use when placing a molecule on a slab. Combine with `surface_builder` (for the slab) and `supercell_dimension_check` (for sizing).
+when_to_use: Use when placing a molecule on a slab. Use `surface_builder` for a new slab and consult `supercell_dimension_check` when periodic sizing is unresolved.
 ---
 
 # Surface Adsorption Instructions
 
 This is instruction-only guidance. No adsorption-site builder is bundled in
-this Toolbox. Use connected OAW resources and user-permitted Sandbox code for
-placement, then verify the output file and import it into Atom Structure only
+this Toolbox. Use connected OAW resources and Sandbox code within the
+requested scope for placement, then verify the output file and import it into Atom Structure only
 through the authorized file bridge with a fresh revision. The numerical
 distances below are starting hypotheses, not universal pass/fail thresholds.
 
 ## Common Workflow
 
-1. **Create substrate surface**
-   - Generate an appropriate surface (see the connected `surface_creation` Skill)
-   - Determine supercell size based on adsorbate and periodic image requirements
-   - Choose vacuum for the slab/adsorbate extent and target accuracy
-   - Test layer count against convergence of the properties of interest
+Reuse supplied structures and apply only the steps needed for the request.
+For an initial geometry, verify the specified site, geometry, and relevant
+contacts and cell clearances. Compare configurations, relax, or test
+convergence when requested or necessary to support a claimed property.
+
+1. **Prepare the substrate if needed**
+   - Generate a slab only if the supplied input does not already meet the request.
+   - Set supercell size and vacuum for the requested geometry and periodic clearance.
 
 2. **Generate adsorbate molecule**
    - Use ASE `molecule()` function for pre-optimized molecular geometries
@@ -43,12 +46,18 @@ distances below are starting hypotheses, not universal pass/fail thresholds.
    - Document adsorption site, height, and orientation parameters
    - Record supercell size and layer count
 
+For an adsorption energy, state the reference for the adsorbate, the clean
+substrate, sign, units and whether the value is per adsorbate or per cell.
+Subtracting only the clean slab gives an energy difference relative to that
+slab. Equal-composition candidates can be ranked by their total energies
+without calculating extra reference systems.
+
 ## Key Considerations
 
 ### Supercell Sizing for Adsorbates
 - Account for adsorbate size, the actual surface basis and image interactions.
 - A trial 10 Å image clearance is a possible starting hypothesis, not a universal
-  minimum. Select and converge a value for the chosen chemistry/calculation.
+  minimum. Choose a value for the requested chemistry and use case.
 - Test larger in-plane cells when the measured separation or convergence requires it.
 - Verify actual periodic image distances after construction
 
@@ -60,7 +69,7 @@ factors; document any subsequent passivation, addition or removal separately.
 No fixed SiO2 atom-count table is supplied: orientation/repeat labels alone do
 not specify a unique slab. See `surface_creation`'s material notes for provenance.
 
-### Layer Optimization for DFT
+### Layer Optimization for DFT Studies That Require Convergence
 - Compare slab thicknesses using the target surface/adsorption properties.
 - For equal atom populations per layer, fixed area and unchanged termination,
   reducing 8 layers to 5 removes 37.5% of slab atoms. Adsorbates, passivation or
@@ -88,7 +97,7 @@ not specify a unique slab. See `surface_creation`'s material notes for provenanc
 
 ### Periodic Image Distance Checking
 - For each atom in adsorbate, find distance to nearest periodic image
-- Compare the minimum distance with the chosen image-separation criterion
+- Compare the minimum distance with the applicable image-separation criterion
 - Use ASE or similar tools to calculate these distances
 - Larger molecules require larger supercells
 
@@ -119,8 +128,8 @@ not specify a unique slab. See `surface_creation`'s material notes for provenanc
   than assuming the most stable configuration in advance
 - A 3.5 Å starting height is illustrative and needs chemistry-specific validation
 
-### General Workflow for Adsorption Studies
-1. Build bulk structure from Materials Project
+### Optional Workflow for Comparative Adsorption Studies
+1. Reuse the supplied substrate, or obtain bulk from an appropriate source if needed
 2. Choose the requested orientations, comparing alternatives when relevant
 3. Converge slab thickness for the target properties
 4. Build supercells meeting the chosen image-separation/convergence criterion
@@ -133,6 +142,6 @@ not specify a unique slab. See `surface_creation`'s material notes for provenanc
 - [ ] Periodic image distances measured against the chosen criterion
 - [ ] Molecular geometry not severely distorted
 - [ ] Correct surface termination
-- [ ] Layer count/thickness justified for the target accuracy
+- [ ] Layer count/thickness meets the geometry or accuracy required by the task
 - [ ] Vacuum per side recorded and justified
 - [ ] Documentation includes supercell size, site, orientation, height

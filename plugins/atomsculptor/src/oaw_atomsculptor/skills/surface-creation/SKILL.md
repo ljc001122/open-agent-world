@@ -1,7 +1,7 @@
 ---
 name: surface_creation
 description: Workflow and pitfalls for generating crystal surfaces (slabs) from bulk structures.
-when_to_use: Use when the user asks for a surface, slab, Miller-indexed face, or surface termination. Read this BEFORE invoking any surface-building tool.
+when_to_use: Use when the user asks for a surface, slab, Miller-indexed face, or surface termination. Read when the surface method or required checks need guidance.
 ---
 
 # Surface Creation
@@ -22,6 +22,11 @@ For deeper material-specific notes, drill down via:
 
 ## Common Workflow
 
+Apply the steps needed for the requested deliverable. Run convergence or
+relaxation studies when requested or needed to support a claimed physical
+property. For an initial slab, validate the requested geometry and state
+which relevant properties remain unevaluated.
+
 1. **Obtain bulk crystal structure**
    - Materials Project search (preferred for real materials), or
    - Manual creation via `crystal_builder` skill / pymatgen / ASE.
@@ -37,14 +42,14 @@ For deeper material-specific notes, drill down via:
    - Specify Miller indices in the selected input cell's basis.
    - `layers` counts ASE equivalent layers, not individual atomic planes.
    - `vacuum` is padding on each side of the slab. For example, 15 Å means
-     approximately 15 Å per side. Choose thickness and vacuum by the requested
-     accuracy and convergence tests, not a fixed universal layer count.
+     approximately 15 Å per side. Choose thickness and vacuum for the requested
+     geometry and check convergence only when required for the target property.
    - pymatgen `SlabGenerator` is an alternative for separately implemented
      termination/thickness workflows; it is not the backend of this script.
 
-4. **Build supercell for desired adsorbate coverage**
+4. **If adsorbate coverage is part of the request, size its supercell**
    - Measure actual adsorbate-image separation. A trial 10 Å clearance can be a
-     starting hypothesis; converge it for the chosen chemistry and calculation.
+     starting hypothesis for the chosen chemistry and calculation.
 
 5. **Validate** (Miller indices, termination, surface coordination, intended PBC,
    structural-unit integrity).
@@ -72,8 +77,8 @@ For deeper material-specific notes, drill down via:
 | Pitfall                              | Fix                                                  |
 |--------------------------------------|------------------------------------------------------|
 | Primitive vs. conventional cell      | Inspect and convert when the chosen surface method needs it. |
-| Wrong surface termination            | Check all terminations, pick one preserving units.   |
-| Insufficient vacuum                  | Increase and verify convergence for the intended calculation. |
-| Excessive slab cost                  | Test fewer layers while checking convergence of the target properties. |
+| Wrong surface termination            | Check that the selected termination matches the request.   |
+| Insufficient vacuum                  | Check the requested margin; test convergence if needed for the target property. |
+| Excessive slab cost                  | Consider fewer layers if the requested thickness allows it. |
 | Interacting adsorbate images          | Enlarge the in-plane cell and test image separation. |
 | Unexpected broken structural units   | Compare terminations with the selected input and requested surface chemistry. |

@@ -58,6 +58,8 @@ def _skill(folder) -> Skill:
         contents["scripts/structure_versions.py"] = files(__package__).joinpath("structure_versions.py").read_text(encoding="utf-8")
     if folder.name == "structure-inspect":
         from .measurements import measurement_contract
+        from .structure import readback_document_contract
+        contents["references/document-contract.json"] = json.dumps(readback_document_contract(), ensure_ascii=False, indent=2)
         contents["references/measurement-contract.json"] = json.dumps(
             measurement_contract(), ensure_ascii=False, indent=2)
     return Skill(

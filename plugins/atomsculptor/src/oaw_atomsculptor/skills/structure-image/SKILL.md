@@ -10,8 +10,12 @@ entry: scripts/structure_image.py
 This script renders a Sandbox file; it does not capture the live OAW Structure
 workspace and does not update an Atom Structure card. Read the Skill from an
 authorized card and run `scripts/structure_image.py` with `run_skill_script`
-and an independently authorized Sandbox. Its PNG remains a Sandbox file until
-an explicitly requested Artifact publish operation succeeds.
+and an independently authorized Sandbox. When the user asks to receive the
+image, publish the PNG with the available, authorized Artifact tool and attach
+the ready version and manifest path in the current Conversation if the
+messaging capability is available. Check its attachment receipt. If either
+capability is unavailable, return the published reference or the saved Sandbox
+path and identify the delivery step still pending.
 
 ```bash
 python3 scripts/structure_image.py generate_structure_image \

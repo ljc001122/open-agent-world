@@ -35,7 +35,8 @@ The methods below are possible starting approaches, not additional bundled
 OAW executables. Only the `smiles_builder.py` script above is packaged with
 this Skill. A Fibonacci-sphere point set is not by itself a chemically bonded
 fullerene; do not present one as a validated cage without topology and bond
-checks. Use only user-permitted libraries and authorized OAW resources.
+checks. Use authorized OAW resources and available libraries that fit the
+request’s method restrictions.
 
 1. **Search for existing structure data**
    - Check Materials Project for crystalline molecular compounds
@@ -107,7 +108,7 @@ checks. Use only user-permitted libraries and authorized OAW resources.
    fit/energy criterion; do not choose a radius by an unexplained fixed buffer.
 
 **Cage Construction Methods:**
-- **C60**: Use `ase.build.molecule('C60')` when that generator is permitted.
+- **C60**: Use `ase.build.molecule('C60')` when it fits the request’s method restrictions.
 - **Other fullerenes**: Use a sourced molecular geometry or construct an explicit
   bonded topology with an appropriate embedding and validation.
 - **Fibonacci sphere**: A possible geometric seed only. Uniform sampling does

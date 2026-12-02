@@ -1,5 +1,6 @@
 """Read and validate atomic structures — inspect a file, measure distances, detect close contacts."""
 import base64
+import hashlib
 import json as _json
 from pathlib import Path
 from typing import Any
@@ -142,14 +143,22 @@ def _resolve_regions(atoms, regions):
     return result
 
 
+def _file_digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
 def _validate_file(folder, file_name, measure, **acceptance):
     path = file_name if folder in ("", ".") else str(Path(folder) / file_name)
     resolved = _resolve_existing_file(path)
     if resolved is None:
         return {"error": f"File not found: {path}"}
+    content_digest = _file_digest(resolved)
     atoms = _load_atoms_from_path(path)
     if isinstance(atoms, dict):
         return atoms
+    if _file_digest(resolved) != content_digest:
+        return {"error": "Structure file changed while it was being read"}
     if acceptance.get("region_checks") is not None:
         try:
             acceptance["region_checks"] = _resolve_regions(atoms, acceptance["region_checks"])
@@ -158,6 +167,7 @@ def _validate_file(folder, file_name, measure, **acceptance):
     result = measure(atoms.get_chemical_symbols(), atoms.positions.tolist(),
                      atoms.cell.array.tolist(), atoms.pbc.tolist(), **acceptance)
     result["file"] = display_path(resolved)
+    result["content_digest"] = content_digest
     return result
 
 
@@ -167,7 +177,8 @@ def validate_structure(folder: str, file_name: str, expected_count: int | None =
                        nearest_neighbor_min: float | None = None,
                        nearest_neighbor_max: float | None = None,
                        connectivity_cutoff: float | None = None, require_connected: bool = False,
-                       region_checks_file: str | None = None, distance_mode: DistanceMode = "auto") -> dict:
+                       region_checks_file: str | None = None, distance_mode: DistanceMode = "auto",
+                       expected_pbc: str | None = None) -> dict:
     """Independently inspect geometry with distances matching the file's PBC."""
     rules = None
     if region_checks_file is not None:
@@ -190,7 +201,7 @@ def validate_structure(folder: str, file_name: str, expected_count: int | None =
         nonperiodic=nonperiodic, nearest_neighbor_min=nearest_neighbor_min,
         nearest_neighbor_max=nearest_neighbor_max, connectivity_cutoff=connectivity_cutoff,
         require_connected=require_connected, region_checks=rules["regions"] if rules else None,
-        distance_mode=distance_mode)
+        distance_mode=distance_mode, expected_pbc=expected_pbc)
     if rules is not None:
         result["region_checks_file"] = region_checks_file
     return result
@@ -303,9 +314,12 @@ def to_atomsculptor_document(folder: str, file_name: str, output_name: str | Non
     source_path = _resolve_existing_file(file_name if folder in ("", ".") else str(Path(folder) / file_name))
     if source_path is None:
         return {"error": f"File not found: {file_name}"}
+    content_digest = _file_digest(source_path)
     atoms = _load_atoms(folder, file_name)
     if isinstance(atoms, dict) and "error" in atoms:
         return atoms
+    if _file_digest(source_path) != content_digest:
+        return {"error": "Structure file changed while it was being read"}
 
     layers = _json_list(atoms.info.get("atomsculptor_layers"), [
         {"id": "atoms", "name": "Atoms", "kind": "atoms", "visible": True}])
@@ -320,6 +334,7 @@ def to_atomsculptor_document(folder: str, file_name: str, output_name: str | Non
     except (ValueError, UnicodeError):
         return {"error": "Invalid encoded atom labels or layer IDs"}
     occupancy_values = atoms.arrays.get("occupancy")
+    occupancy_known = atoms.arrays.get("atomsculptor_occupancy_known")
     entries: list[dict[str, Any]] = []
     for index in range(len(atoms)):
         entry: dict[str, Any] = {
@@ -332,7 +347,8 @@ def to_atomsculptor_document(folder: str, file_name: str, output_name: str | Non
         }
         if label_values is not None and index < len(label_values):
             entry["label"] = str(label_values[index])
-        if occupancy_values is not None and index < len(occupancy_values):
+        if (occupancy_values is not None and index < len(occupancy_values)
+                and (occupancy_known is None or bool(occupancy_known[index]))):
             entry["occupancy"] = float(occupancy_values[index])
         entries.append(entry)
     if len({entry["id"] for entry in entries}) != len(entries):
@@ -363,7 +379,10 @@ def to_atomsculptor_document(folder: str, file_name: str, output_name: str | Non
             _json.dumps(result["document"], ensure_ascii=False, separators=(",", ":")), encoding="utf-8"))
         return {"output_document_file": display_path(output_path),
                 "input_structure_file": display_path(source_path),
-                "atom_count": len(entries), "size_bytes": output_path.stat().st_size}
+                "content_digest": content_digest,
+                "atom_count": len(entries), "size_bytes": output_path.stat().st_size,
+                "source_arrays": sorted(atoms.arrays), "document_atom_fields": sorted({key for entry in entries for key in entry}),
+                "conversion_scope": "Only mapped document fields are serialized. Arbitrary ASE arrays, calculators and constraints are not automatically retained."}
     return result
 
 
@@ -394,7 +413,7 @@ def from_atomsculptor_document(document: str, output_name: str = "structure.extx
     ids: list[int] = []
     layer_ids: list[str] = []
     labels: list[str] = []
-    occupancies: list[float] = []
+    occupancies: list[float | None] = []
     for entry in records:
         if not isinstance(entry, dict):
             continue
@@ -407,7 +426,8 @@ def from_atomsculptor_document(document: str, output_name: str = "structure.extx
         ids.append(int(entry.get("id", len(ids))))
         layer_ids.append(str(entry.get("layer_id", "atoms"))[:120] or "atoms")
         labels.append(str(entry.get("label", ""))[:120])
-        occupancies.append(float(entry.get("occupancy", 1.0)))
+        occupancy = entry.get("occupancy")
+        occupancies.append(float(occupancy) if occupancy is not None else None)
     if not symbols:
         return {"error": "Document contains no atoms"}
 
@@ -420,14 +440,22 @@ def from_atomsculptor_document(document: str, output_name: str = "structure.extx
     atoms.new_array("atomsculptor_id", np.array(ids, dtype=int))
     _write_strings(atoms, "layer_id", layer_ids)
     _write_strings(atoms, "atomsculptor_label", labels)
-    atoms.new_array("occupancy", np.array(occupancies, dtype=float))
+    if any(value is not None for value in occupancies):
+        # extxyz numeric columns cannot represent nullable values. A presence
+        # mask preserves unknown values without conflating explicit zero with 1.
+        atoms.new_array("occupancy", np.array([value if value is not None else 1.0
+                                              for value in occupancies], dtype=float))
+        if any(value is None for value in occupancies):
+            atoms.new_array("atomsculptor_occupancy_known", np.array(
+                [value is not None for value in occupancies], dtype=bool))
     atoms.info["atomsculptor_layers"] = _json.dumps(value.get("layers") or [
         {"id": "atoms", "name": "Atoms", "kind": "atoms", "visible": True}])
     atoms.info["atomsculptor_active_layers"] = _json.dumps(value.get("active_layer_ids") or ["atoms"])
 
     output_path = resolve_output_path(output_name)
     write(output_path, atoms)
-    return {"output_structure_file": display_path(output_path), "atom_count": len(atoms)}
+    return {"output_structure_file": display_path(output_path), "atom_count": len(atoms),
+            "atom_arrays": sorted(atoms.arrays), "calculator_restored": False, "constraints_restored": False}
 
 
 def analyze_topology(folder: str, file_name: str, connectivity_cutoff: float,

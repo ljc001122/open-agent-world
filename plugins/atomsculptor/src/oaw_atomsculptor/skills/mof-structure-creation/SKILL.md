@@ -9,11 +9,12 @@ when_to_use: Use when the user requests a MOF or another metal-node and organic-
 This is an instruction-only OAW Skill. The old `mof_builder.py`, MOF-5 and
 Cu-BTC template commands are **not** bundled in this Toolbox. Do not claim
 that a MOF builder tool is available. Use only a connected, authorized source
-of structural data or user-permitted code in an authorized Sandbox.
+of structural data or code within the requested scope in an authorized Sandbox.
 
 1. Establish the exact framework, composition, linker, metal node, topology,
    cell setting and whether an experimental structure is required. Ask for
-   clarification when these choices materially change the result.
+   clarification only when a choice remains unresolved, materially changes
+   the result, and cannot be inferred from the request or source structure.
 2. If using Materials Project or another database, obtain the structure
    through an authorized networked resource; distinguish a fetched structure
    from a manually constructed idealization. Never present remembered lattice

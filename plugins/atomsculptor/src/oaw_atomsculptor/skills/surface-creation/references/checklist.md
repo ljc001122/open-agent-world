@@ -30,5 +30,5 @@ Copy the exact authorized toolbox/skill selector from the tool declaration.
 - Reinspect the converted file; output formats can change which metadata/PBC survive.
 
 ## Reconstruction & relaxation
-- Real surfaces may reconstruct — plan a relaxation step if accuracy matters.
+- Real surfaces may reconstruct. Plan relaxation when the request requires it or a claimed property depends on it.
 - Multiple stable terminations may exist for clean surfaces — check literature.

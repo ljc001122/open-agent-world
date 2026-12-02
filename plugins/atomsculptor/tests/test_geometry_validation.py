@@ -1,12 +1,12 @@
 """Known finite graphene roll-up and adversarial validator fixtures."""
 import importlib.util
 import math
-from pathlib import Path
 
 import pytest
 
 
 from skill_materialization import skill_scripts
+from pathlib import Path
 SCRIPTS = skill_scripts("structure_inspect")
 spec = importlib.util.spec_from_file_location("structure_validation", SCRIPTS / "structure_validation.py")
 validation = importlib.util.module_from_spec(spec)
@@ -197,3 +197,42 @@ def test_missing_neighbor_dependency_is_unsupported_never_a_false_pass(monkeypat
         [[1, 0, 0], [0, 1, 0], [0, 0, 1]], [True]*3)
     assert not result["passed"] and result["validation_status"] == "unsupported"
     assert validation.measure_structure(["C"]*2, [[0, 0, 0], [1, 0, 0]], None, [False]*3)["passed"]
+
+
+@pytest.mark.parametrize('cell,pbc', [
+    ([[2,0,0],[1,3,0],[0,0,10]], [True,True,False]),
+    ([[3,1,0],[0,4,1],[1,0,5]], [True,True,True])])
+def test_periodic_duplicates_fail_with_witness_before_dense_neighbor_allocation(monkeypatch, cell, pbc):
+    import numpy as np
+    positions = [(np.array([k, 0, 0]) @ np.array(cell)).tolist() for k in range(1000)]
+    def forbidden(*args, **kwargs):
+        raise AssertionError('Must reject a proven overlap before allocating neighbor arrays')
+    monkeypatch.setattr(validation, '_neighbors', forbidden)
+    report = validation.measure_structure(['C']*len(positions), positions, cell, pbc,
+        min_distance=.2, connectivity_cutoff=2)
+    assert not report['passed'] and report['overlap_detected']
+    assert report['overlap_witness']['distance_angstrom'] < .2
+    assert report['minimum_pair_distance_angstrom'] is None and report['coordination_counts'] is None
+    assert 'not a global minimum' in report['remaining_measurements']
+
+
+def test_duplicate_key_requires_cartesian_witness_and_respects_nonperiodic_axes():
+    assert validation._periodic_duplicate([[0,0,0],[20,0,0]],
+        [[1e12,0,0],[0,1e12,0],[0,0,1e12]], [True]*3, .2) is None
+    assert validation._periodic_duplicate([[0,0,0],[0,0,10]],
+        [[2,0,0],[0,2,0],[0,0,10]], [True,True,False], .2) is None
+
+
+
+def test_near_boundary_rounded_keys_cannot_fabricate_an_overlap_in_a_large_cell():
+    assert validation._periodic_duplicate([[0,0,0],[1e12-20,0,0]],
+        [[1e12,0,0],[0,1e12,0],[0,0,1e12]], [True]*3, .2) is None
+
+
+@pytest.mark.parametrize("mask,passed", [("TTT", False), ("*TT", True), ("FTT", True), ("invalid", False)])
+def test_mixed_boundary_conditions_match_only_the_requested_cell_axes(mask, passed):
+    result = validation.measure_structure(["Cu"], [[0, 0, 0]], [[4, 0, 0], [0, 4, 0], [0, 0, 4]],
+                                          [False, True, True], expected_pbc=mask)
+    assert result["passed"] is passed
+    if mask == "TTT":
+        assert any("axis a" in v for v in result["violations"])

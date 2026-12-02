@@ -10,8 +10,8 @@ This is guidance, not a bundled sandwich-builder script. Use only connected
 OAW Skills and a separately authorized Sandbox. The ZSL interface procedure
 below refers to the `interface_builder` Skill script invoked through
 `run_skill_script`, not a standalone `build_interface` Agent tool. When a
-required construction step has no packaged script, use user-permitted Sandbox
-code and verify its output; do not claim that a missing tool ran. Save the
+required construction step has no packaged script, use Sandbox code within
+the requested scope and verify its output; do not claim that a missing tool ran. Save the
 result as a file, then use the Structure file bridge and a fresh revision if
 the open Atom Structure should be replaced.
 
@@ -25,7 +25,7 @@ the open Atom Structure should be replaced.
 2. **Create individual components**
    - Generate or obtain bottom substrate surface (e.g., Fe (100))
    - Generate or obtain top substrate surface (e.g., hexagonal SiO2 (001))
-   - Create molecule using SMILES or other method with geometry optimization
+   - Use the supplied molecule or build it by a suitable method. Optimize it if the task requires it.
 
 3. **Build lattice-matched interface**
    - If appropriate, use the connected `interface_builder` Skill's ZSL script
@@ -34,11 +34,11 @@ the open Atom Structure should be replaced.
 
 4. **Check supercell dimensions**
    - Verify molecule fits within lateral cell dimensions
-   - Ensure 10-15 Å margin in all lateral directions
+   - Measure clearance against the chosen PBC and the requested geometry.
    - Expand supercell if necessary
 
 5. **Insert molecule into gap**
-   - Place molecule at center of gap region
+   - Place the molecule at the requested site, or use the gap center as an initial trial.
    - Verify no overlaps with substrate atoms
    - Check molecular orientation is appropriate
 
@@ -66,13 +66,13 @@ For creating multi-layer van der Waals heterostructures (e.g., graphene/MoS2/GaA
    - Example: GaAs (001) with 4 layers gives ~10.8 Å thickness
 
 4. **Stack layers with proper vdW gaps**
-   - Typical vdW gap: 3.5 Å between layers
+   - Use the requested gap or a justified estimate for the selected layers.
    - Manually stack layers in correct order
    - Center each layer in xy-plane
    - Adjust z-positions for proper gaps
 
 5. **Validate heterostructure**
-   - Check minimum interatomic distances (> 1.4 Å)
+   - Check shortest contacts against criteria appropriate to the actual species and request.
    - Verify no broken structural motifs
    - Confirm correct layer ordering
 
@@ -100,7 +100,8 @@ gaas = surface(gaas_bulk, (0,0,1), 4, vacuum=10.0)
 - Add margins for molecule movement during simulation
 - Example: 15 Å gap for 4.5 Å thick ibuprofen provides ~10 Å total margin
 
-### vdW Gap Distances
+### Illustrative vdW Gap Estimates
+These examples are starting estimates; use the requested gap or justify the value for the actual materials.
 - Between 2D materials: 3.5 Å typical
 - Between metal and 2D material: 2.5-3.0 Å
 - Between oxide and 2D material: 3.0-3.5 Å
@@ -116,10 +117,9 @@ gaas = surface(gaas_bulk, (0,0,1), 4, vacuum=10.0)
 - Use appropriate method
 - SMILES strings can generate initial 3D structure
 - Geometry optimization (e.g., MMFF with RDKit) provides realistic dimensions
-- Final structure: 391 atoms, ~17×16 Å lateral dimensions
 
 ### 2D Material Structural Integrity
-- **Critical**: Use specialized ASE functions for 2D materials
+- Use specialized ASE builders when suitable and allowed by the request. Verify the intended layer geometry with any method.
 - build_surface on bulk TMDs may cut through layers incorrectly
 - build_interface may not preserve 2D material structure properly
 - Always verify hexagonal rings in graphene, trilayer structure in TMDs
@@ -135,7 +135,7 @@ gaas = surface(gaas_bulk, (0,0,1), 4, vacuum=10.0)
 | Wrong MoS2 structure | Missing S-Mo-S trilayer | Use ase.build.mx2() for 2H phase |
 | Bulk instead of thin slab | Excessive thickness for 3D layer | Use surface() with few layers, not bulk structure |
 | Wrong layer ordering | Layers in incorrect sequence | Flip interface structure or manually stack |
-| Close contacts | Atoms too close (< 1.5 Å) | Use ASE supercell with proper wrapping |
+| Close contacts | Measured contacts violate the applicable criterion | Check placement and periodic images before changing the cell |
 
 ## Additional Tips
 
@@ -152,7 +152,7 @@ When build_interface struggles with dissimilar structures:
 - Manual stacking avoids forced lattice matching that breaks structure
 
 ### Validation for Heterostructures
-- Minimum interatomic distance check: should be > 1.4 Å
+- Record the shortest relevant contacts and the species-dependent criteria used.
 - Verify graphene hexagonal rings intact
 - Verify MoS2 S-Mo-S trilayer structure correct
 - Check vdW gaps are as specified

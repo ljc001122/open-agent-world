@@ -7,11 +7,17 @@ when_to_use: Read for a nanostructure task when geometry, chirality, PBC or fill
 # Nanostructure creation
 
 This is guidance, not an executable builder. Read it from an authorized OAW
-Skill card or Toolbox. Use the packaged `nanotube_builder` only if the user
-permits `ase.build.nanotube`; otherwise write and run authorized Sandbox code
-that meets the user's restrictions. No `cylinder_filler`, `molecule_filler`,
+Skill card or Toolbox. Use the packaged `nanotube_builder` when ASE's
+generator fits the request and its method restrictions. Otherwise use custom
+code in the authorized Sandbox within those same restrictions. No
+`cylinder_filler`, `molecule_filler`,
 `atomic_text` or generic nanoparticle builder is shipped in this Toolbox.
 Do not attempt to call those names as OAW tools.
+
+Before abandoning an installed constructor after an empty search, check its
+parameter definitions and legal boundary values in its docstring or a minimal
+example. Report the ranges actually tried. Skip this check when the constructor
+already produced the requested geometry.
 
 ## Choosing the next calculation
 

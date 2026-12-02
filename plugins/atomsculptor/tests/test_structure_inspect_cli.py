@@ -82,7 +82,7 @@ def test_saved_labels_survive_reordering_translation(tmp_path):
     assert check()[0] != 0
 
 
-def test_saved_cnt_validation_conversion_and_round_trip(tmp_path):
+def test_saved_cnt_validation_conversion_and_round_trip(tmp_path, monkeypatch):
     positions, cell = finite_tube()
     atoms = ase.Atoms("C80", positions=positions, cell=cell, pbc=False)
     atoms.new_array("atomsculptor_id", np.arange(11, 91))
@@ -97,6 +97,8 @@ def test_saved_cnt_validation_conversion_and_round_trip(tmp_path):
                           "--output-name", "cnt.document.json")
     assert code == 0
     assert exported["input_structure_file"] == source.name
+    import hashlib
+    assert measured["content_digest"] == exported["content_digest"] == hashlib.sha256(source.read_bytes()).hexdigest()
     document = tmp_path / "cnt.document.json"
     assert exported["output_document_file"] == document.name and "output_sha256" not in exported
     data = json.loads(document.read_text())
@@ -114,6 +116,11 @@ def test_saved_cnt_validation_conversion_and_round_trip(tmp_path):
     restored = read(tmp_path / "roundtrip.extxyz")
     np.testing.assert_allclose(restored.positions, atoms.positions)
     np.testing.assert_equal(restored.arrays["atomsculptor_id"], atoms.arrays["atomsculptor_id"])
+    # Native text encoding remains compatible with the stricter custom-array helper.
+    from oaw_atomsculptor.modelling_io import write_extxyz
+    with monkeypatch.context() as isolated:
+        isolated.chdir(tmp_path)
+        assert write_extxyz('helper-roundtrip.extxyz', restored)['round_trip']
     code, _ = cli(tmp_path, "to_atomsculptor_document", "--folder", ".", "--file-name", "roundtrip.extxyz",
                    "--output-name", "restored.json")
     assert code == 0
@@ -218,3 +225,28 @@ async def test_delivery_pipeline_uses_real_cli_then_imports_and_reads_back_once(
     assert result['ok'], result
     assert len(imported) == 1 and e.confirmed['structure'] == 2 and e.workflow.current == 'complete'
     assert [x[0] for x in commands] == ['validate_structure', 'validate_structure', 'to_atomsculptor_document']
+
+
+@pytest.mark.parametrize("occupancies", [[None, None], [None, 0.0, 0.5, 1.0], [0.0, 0.5, 1.0]])
+def test_native_document_nullable_occupancy_round_trip(tmp_path, occupancies):
+    from oaw_atomsculptor.structure import StructureDocument
+    document = StructureDocument.model_validate({"atoms": [
+        {"id": i + 10, "symbol": "C", "x": float(i), "y": 2., "z": 3.,
+         "occupancy": occupancy} for i, occupancy in enumerate(occupancies)],
+        "cell": [[9., 0., 0.], [0., 8., 0.], [0., 0., 7.]], "pbc": [True, False, True]})
+    staged = tmp_path / "native.json"
+    staged.write_text(document.model_dump_json())
+    assert json.loads(staged.read_text())["atoms"][0]["occupancy"] == occupancies[0]
+    code, result = cli(tmp_path, "from_atomsculptor_document", "--document", staged.name,
+                       "--output-name", "native.extxyz")
+    assert code == 0 and result["atom_count"] == len(occupancies)
+    atoms = read(tmp_path / "native.extxyz")
+    np.testing.assert_allclose(atoms.positions, [[i, 2, 3] for i in range(len(occupancies))])
+    np.testing.assert_allclose(atoms.cell.array, document.cell)
+    assert atoms.pbc.tolist() == [True, False, True]
+    code, _ = cli(tmp_path, "to_atomsculptor_document", "--folder", ".", "--file-name", "native.extxyz",
+                  "--output-name", "returned.json")
+    assert code == 0
+    restored = StructureDocument.model_validate_json((tmp_path / "returned.json").read_text())
+    assert [a.id for a in restored.atoms] == [a.id for a in document.atoms]
+    assert [a.occupancy for a in restored.atoms] == occupancies

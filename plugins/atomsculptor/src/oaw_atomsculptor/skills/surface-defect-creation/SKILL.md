@@ -20,7 +20,8 @@ PBC must survive a Sandbox round trip.
 3. For a small explicit edit, produce one complete validated replacement
    document and pass `expected_revision` to `replace_atom_structure`. Preserve
    stable IDs for all retained atoms. For a larger edit, stage the document
-   into an authorized Sandbox, run user-permitted code, convert its output and
+   into an authorized Sandbox, run code within the requested scope, convert
+   its output and
    import with the latest document revision.
 4. Verify the changed atom count and composition, defect locations, nearest
    distances, local coordination and any periodic-image interactions from the

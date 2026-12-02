@@ -1,7 +1,7 @@
 ---
 name: nanotube_builder
 description: Build carbon nanotubes (CNTs) of any chirality (n,m), length, bond, and PBC.
-when_to_use: Use when the user asks to build a CNT, an armchair/zigzag/chiral tube, or a starting tube to be filled later. Pair with `nanostructure_creation` for the design checklist.
+when_to_use: Use when the user asks to build a CNT, an armchair/zigzag/chiral tube, or a starting tube to be filled later. Consult `nanostructure_creation` when chirality, periodicity, or filling needs a design decision.
 entry: scripts/nanotube_builder.py
 ---
 
@@ -9,8 +9,9 @@ entry: scripts/nanotube_builder.py
 
 Single-command CLI built on top of `ase.build.nanotube`. Reports diameter,
 chirality type (armchair / zigzag / chiral), tube length, cell, and atom count.
-Use it only when the user permits ASE's prebuilt nanotube generator. A user
-prohibition on prebuilt generators takes precedence over this Skill.
+Use this ASE generator for an authorized construction task unless the user
+restricts the method or prohibits prebuilt generators. Ordinary use of an
+available generator within the request needs no separate confirmation.
 
 Read this Skill through the connected OAW Skill Toolbox (or direct Skill card),
 then invoke `scripts/nanotube_builder.py` with `run_skill_script` and an
@@ -47,7 +48,7 @@ nearest-neighbour distances and axial clearance before importing it into an
 Atom Structure. Use the Structure file bridge and a fresh document revision;
 the Skill itself does not write an OAW card.
 
-For chirality / diameter guidance and post-build steps, read the separate
+When additional chirality, diameter, or post-build guidance is needed, read the separate
 `nanostructure_creation` Skill: use `read_skills` with the authorized `toolbox`
 and `skill_id="nanostructure_creation"`, or `read_skill` with its independently
 authorized `skill` selector. Omit `file_path` to read its instructions; a sibling
