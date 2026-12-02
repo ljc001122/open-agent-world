@@ -12,6 +12,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--database", type=Path, required=True)
     parser.add_argument("--output-root", type=Path, required=True)
+    parser.add_argument("--artifact-root", type=Path, help="Native Artifact store; defaults to DATA_ROOT/assets/artifacts")
     parser.add_argument("--label", default="difficult problem")
     parser.add_argument("--run-id")
     parser.add_argument("--manual-source", type=Path)
@@ -23,7 +24,8 @@ def main():
     options = parser.parse_args()
     print(export_run(options.database, options.output_root, run_id=options.run_id,
                      label=options.label, manual_source=options.manual_source, task_id=options.task_id,
-                     repeat=options.repeat, variant=options.variant, acceptance=options.acceptance))
+                     repeat=options.repeat, variant=options.variant, acceptance=options.acceptance,
+                     artifact_root=options.artifact_root))
 
 
 if __name__ == "__main__":

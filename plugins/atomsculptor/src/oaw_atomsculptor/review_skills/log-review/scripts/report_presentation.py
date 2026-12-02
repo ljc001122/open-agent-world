@@ -47,17 +47,14 @@ def compact_story(entries):
 
 
 def decision_text(entry):
-    text = entry['reasoning_summary'] or '思考摘要未保留。'
+    text = entry['reasoning_summary'] or '记录未说明当时的理由。'
     if entry['reasoning_summary'] and entry['summary_basis'] != 'stated':
         text = ('（推断）' if entry['summary_basis'] == 'inferred' else '（依据未知）') + text
     return text
 
 
 def operation_text(entry):
-    status = entry['native_status']
-    failed = any(word in status for word in ('failed', 'rejected', 'error')) or (
-        status.startswith('exit ') and status.split(' / ')[0] != 'exit 0')
-    return entry['title'] + ('（未通过，详见完整记录）' if failed else '')
+    return entry.get('operation_summary') or entry['title']
 
 
 def story_html(entries):
@@ -81,8 +78,8 @@ def story_html(entries):
                 body += ' · ' + escape(PROVENANCE[item['provenance']]) + '</figcaption></figure>'
             body += '</div>'
         else:
-            body = '<p>' + escape('思考：' + ' '.join(wrapped(decision_text(entry), 100, 2))) + '</p>'
-            body += '<p>操作：' + escape(' '.join(wrapped(operation_text(entry), 100, 2))) + '</p>'
+            body = '<p>' + escape('思考：' + decision_text(entry)) + '</p>'
+            body += '<p>操作：' + escape(operation_text(entry)) + '</p>'
         sections.append('<section class="chain-step ' + entry['kind'] + '" id="' + escape(entry['id'], quote=True) + '">' + body + '</section>')
     return '<div class="chain">' + '<div class="chain-arrow" aria-hidden="true">↓</div>'.join(sections) + '</div>'
 
@@ -100,7 +97,7 @@ def wrapped(text, columns, limit):
             used += size
     if line or not lines:
         lines.append(line.rstrip())
-    return lines[:limit-1] + [lines[limit-1].rstrip() + '…'] if len(lines) > limit else lines
+    return lines[:limit-1] + [lines[limit-1].rstrip() + '…'] if limit is not None and len(lines) > limit else lines
 
 
 def flowchart(entries, image_root=None):
@@ -151,8 +148,8 @@ def flowchart(entries, image_root=None):
                 text_lines([f'历史版本缺失（{missing}）'], 72, y+height+20, 14, '#6a7c86')
                 height += 34
         else:
-            summary = wrapped('思考：'+decision_text(entry), 92, 2)
-            operation = wrapped('操作：'+operation_text(entry), 92, 2)
+            summary = wrapped('思考：'+decision_text(entry), 92, None)
+            operation = wrapped('操作：'+operation_text(entry), 92, None)
             text_lines(summary, 72, y+22)
             text_lines(operation, 72, y+30+len(summary)*25)
             height = (len(summary)+len(operation))*25+22

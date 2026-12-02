@@ -21,15 +21,86 @@ def aliases(attempts):
     return result
 
 
-def file_candidates(root, attempt, path):
-    """Exact native task paths only; a basename match cannot establish ownership."""
-    if not isinstance(path, str) or not path or PurePosixPath(path).is_absolute() or '..' in PurePosixPath(path).parts or '\\' in path:
-        return []
-    possible = [root / path]
+def snapshot_workspace(attempt, commands, tool=None):
+    """Resolve one source workspace from native command receipts or saved bindings."""
     bindings = attempt['run'].get('lifecycle', {}).get('sandbox_workspaces', {})
-    for sandbox, binding in bindings.items():
-        possible.append(root / 'sandbox files' / sandbox / 'workspace' / binding.get('directory', '') / path)
-    return sorted({p.relative_to(root).as_posix() for p in possible if p.is_file() and p.resolve().is_relative_to(root)})
+    args = (tool.get('effective_arguments') or tool.get('arguments') or {}) if tool else {}
+    target = args.get('sandbox') if isinstance(args, dict) else None
+    workspaces = set()
+    for command in commands:
+        sandbox = command.get('sandbox_id')
+        if isinstance(sandbox, str) and sandbox:
+            directory = command.get('working_directory')
+            if directory is None:
+                directory = bindings.get(sandbox, {}).get('directory')
+            if not isinstance(directory, str):
+                return None
+            workspaces.add((sandbox, directory))
+    if workspaces:
+        if len(workspaces) != 1 or any(not command.get('sandbox_id') for command in commands):
+            return None
+        return next(iter(workspaces))
+    if not bindings:
+        return None, ''  # Older flat archives may carry files directly.
+    if isinstance(target, str) and target in bindings:
+        sandbox = target
+    elif len(bindings) == 1:
+        sandbox = next(iter(bindings))
+    else:
+        return None
+    directory = bindings[sandbox].get('directory', '')
+    return (sandbox, directory) if isinstance(directory, str) else None
+
+
+def snapshot_path(root, workspace, path):
+    """Only the selected workspace can supply a snapshot of this path."""
+    if (workspace is None or not isinstance(path, str) or not path or PurePosixPath(path).is_absolute()
+            or '..' in PurePosixPath(path).parts or '\\' in path):
+        return None
+    sandbox, directory = workspace
+    if (sandbox and (PurePosixPath(sandbox).parts != (sandbox,) or sandbox == '..' or '\\' in sandbox)
+            or PurePosixPath(directory).is_absolute() or '..' in PurePosixPath(directory).parts or '\\' in directory):
+        return None
+    base = root / 'sandbox files' / sandbox / 'workspace' / directory if sandbox else root
+    file = base / path
+    if file.is_file() and base.is_relative_to(root) and file.resolve().is_relative_to(base):
+        return file.relative_to(root).as_posix()
+    return None
+
+
+STRUCTURE_SUFFIXES = {'.extxyz', '.xyz', '.cif', '.vasp', '.poscar', '.pdb', '.traj', '.json'}
+DATA_SUFFIXES = {'.npz', '.npy', '.csv', '.tsv'}
+
+
+def is_structure_file(path):
+    if path.suffix.lower() not in STRUCTURE_SUFFIXES:
+        return path.name.upper() in {'POSCAR', 'CONTCAR'}
+    if path.suffix.lower() != '.json' or not path.is_file():
+        return True
+    try:
+        value = json.loads(path.read_text(encoding='utf-8'))
+    except (ValueError, OSError):
+        return False
+    return isinstance(value, dict) and isinstance(value.get('atoms'), list)
+
+
+def add_file_reference(root, node, item):
+    path = item.get('path')
+    candidate = root / path if path else PurePosixPath(item['workspace_path'])
+    if (is_structure_file(candidate) if path else
+            candidate.suffix.lower() in STRUCTURE_SUFFIXES or candidate.name.upper() in {'POSCAR', 'CONTCAR'}):
+        node['structures'].append(item)
+    else:
+        node['attachments'].append({**item, 'file_kind': 'data_attachment'})
+
+
+def source_session(root):
+    path = root / 'task.json'
+    if path.is_file() and path.resolve().is_relative_to(root):
+        value = json.loads(path.read_text(encoding='utf-8')).get('source_session')
+        if isinstance(value, dict):
+            return value
+    return {}
 
 
 def declared_files(tool):
@@ -49,7 +120,7 @@ def declared_files(tool):
         for key in ('document_file', 'file'):
             if isinstance(response.get(key), str):
                 files.append((response[key], 'unchanged'))
-    return list(dict.fromkeys((path, relation) for path, relation in files if path))
+    return list(dict.fromkeys((path, relation) for path, relation in files if isinstance(path, str) and path))
 
 
 def retained_files(root, attempt, commands):
@@ -72,6 +143,7 @@ def retained_files(root, attempt, commands):
 def native_plan(root, attempts, operation_rows):
     """A graph of executions/structure actions; every other call stays in the ledger."""
     by_tool = {(a['run']['run_id'], t['id']): (a, t) for a in attempts for t in a['tools']}
+    by_command = {(a['run']['run_id'], c['id']): c for a in attempts for c in a['commands']}
     selected, seen_commands = [], set()
     special = {'validate_modelling_artifact', 'run_delivery_step', 'replace_atom_structure',
         'import_atom_structure_file', 'build_supercell'}
@@ -88,22 +160,39 @@ def native_plan(root, attempts, operation_rows):
         if response.get('error') and not fresh:
             continue
         seen_commands.update((row['run_id'], value) for value in fresh)
-        selected.append((row, attempt, tool, fresh))
-    def file_identity(attempt, path):
-        paths = file_candidates(root, attempt, path)
-        if len(paths) == 1:
-            return ('saved_file', paths[0])
-        origin = attempt['run'].get('lifecycle', {}).get('task_workspace', {}).get('origin_run_id') or attempt['run']['run_id']
-        return (origin, path)
+        commands = [by_command.get((row['run_id'], result['command_id']), result) for _, result in executions]
+        selected.append((row, attempt, tool, fresh, snapshot_workspace(attempt, commands, tool)))
+
+    def file_identity(attempt, workspace, path):
+        if workspace is None:
+            return 'unknown', attempt['run']['run_id'], path
+        sandbox, directory = workspace
+        return 'workspace', sandbox, (PurePosixPath(directory) / path).as_posix()
 
     last_writer = {}
-    for index, (_, attempt, tool, fresh) in enumerate(selected):
-        paths = declared_files(tool) + [(item["workspace_path"], "output") for item in retained_files(root, attempt, fresh)]
-        for path, relation in paths:
+    declarations = {}
+    seen = set()
+    for index, (_, attempt, tool, fresh, workspace) in enumerate(selected):
+        retained = retained_files(root, attempt, fresh)
+        actual_writes = {item["workspace_path"] for item in retained}
+        actual_writes.update(item.get("path") for item in (tool.get("response") or {}).get("execution", {}).get("saved_outputs", []))
+        files = []
+        for path, relation in declared_files(tool):
+            identity = file_identity(attempt, workspace, path)
+            # A repeated artifact declaration is a reference unless a native
+            # write receipt confirms another version. First legacy declarations
+            # remain outputs with explicitly unversioned snapshot provenance.
+            if relation == "output" and identity in seen and path not in actual_writes:
+                relation = "unchanged"
+            files.append((path, relation))
+            if relation == "output":
+                seen.add(identity)
+        declarations[index] = files
+        for path, relation in files + [(item["workspace_path"], "output") for item in retained]:
             if relation == 'output':
-                last_writer[file_identity(attempt, path)] = index
+                last_writer[file_identity(attempt, workspace, path)] = index
     nodes = []
-    for index, (row, attempt, tool, fresh) in enumerate(selected):
+    for index, (row, attempt, tool, fresh, workspace) in enumerate(selected):
         node = {'id': row['short_id'].replace(':', '-'), 'title': row['action'],
             'run_id': row['run_id'], 'tool_id': row['tool_id'], 'parents': [],
             'outcome': '; '.join(row['observed']), 'structures': [], 'attachments': [],
@@ -123,21 +212,22 @@ def native_plan(root, attempts, operation_rows):
         if tool['name'] == 'run_delivery_step':
             for item in historical:
                 item['relation'] = 'unchanged'  # Conversion preserves the supplied geometry.
-        node['structures'].extend(historical)
-        for path, relation in declared_files(tool):
+        for item in historical:
+            add_file_reference(root, node, item)
+        for path, relation in declarations[index]:
             if any(item["workspace_path"] == path for item in historical):
                 continue
-            paths = file_candidates(root, attempt, path)
-            newer = last_writer.get(file_identity(attempt, path), index) > index
-            if len(paths) == 1 and not newer:
-                item = {'path': paths[0], 'provenance': 'collection_snapshot', 'relation': relation,
+            snapshot = snapshot_path(root, workspace, path)
+            newer = last_writer.get(file_identity(attempt, workspace, path), index) > index
+            if snapshot and not newer:
+                item = {'path': snapshot, 'provenance': 'collection_snapshot', 'relation': relation, 'workspace_path': path,
                     'note': 'Exact path referenced by this native operation. Collected later; the original bytes at this step are not independently preserved.'}
             else:
-                item = {'provenance': 'missing', 'relation': relation,
-                    'note': f'{path}: ' + ('a later recorded producer used this path; do not substitute its snapshot.' if newer
+                item = {'provenance': 'missing', 'relation': relation, 'workspace_path': path,
+                    'note': f'{path}: ' + ('a later operation references this path; its exact earlier bytes are unconfirmed, so do not substitute the current snapshot.' if newer
                         else 'no unique saved file at this native task path.')}
-            node['structures'].append(item)
-        if not node['structures']:
+            add_file_reference(root, node, item)
+        if not node['structures'] and not node['attachments']:
             node['structures'].append({'provenance': 'missing',
                 'note': 'No step-specific structure file was retained or declared. This node is an execution record, not proof of a geometry edit.'})
         nodes.append(node)
@@ -148,6 +238,7 @@ def native_plan(root, attempts, operation_rows):
             if (attempt['run']['run_id'], command['id']) in seen_commands:
                 continue
             references = retained_files(root, attempt, [command['id']])
+            workspace = snapshot_workspace(attempt, [command])
             argv = command.get('argv', [])
             if isinstance(argv, list):
                 # These are the existing Skill CLI's literal file selectors,
@@ -160,18 +251,58 @@ def native_plan(root, attempts, operation_rows):
                     path = str(PurePosixPath(options.get('--folder', '.')) / options[flag]) if flag == '--file-name' else options[flag]
                     if any(item.get("workspace_path") == path for item in references):
                         continue
-                    paths = file_candidates(root, attempt, path)
-                    if len(paths) == 1:
-                        references.append({'path': paths[0], 'provenance': 'collection_snapshot',
-                            'relation': 'unchanged' if flag != '--output-name' else 'output',
-                            'note': 'Referenced by literal native command argv; current collected bytes, not an independently preserved execution-time version.'})
-            nodes.append({'id': f'A{n}-C{i:03d}', 'step': f'A{n}:C{i:03d}', 'title': '原生命令记录',
+                    snapshot = snapshot_path(root, workspace, path)
+                    relation = 'unchanged' if flag != '--output-name' else 'output'
+                    if snapshot:
+                        references.append({'path': snapshot, 'provenance': 'collection_snapshot', 'relation': relation,
+                            'workspace_path': path, 'note': 'Referenced by literal native command argv; current collected bytes, not an independently preserved execution-time version.'})
+                    else:
+                        references.append({'provenance': 'missing', 'relation': relation,
+                            'workspace_path': path, 'note': f'{path}: no saved file in the recorded Sandbox workspace.'})
+            node = {'id': f'A{n}-C{i:03d}', 'step': f'A{n}:C{i:03d}', 'title': '原生命令记录',
                 'run_id': attempt['run']['run_id'], 'command_id': command['id'], 'parents': [],
-                'structures': references, 'attachments': [], 'kind': 'execution',
+                'structures': [], 'attachments': [], 'kind': 'execution',
                 'started_at': command.get('started_at'),
-                'outcome': 'No recorded tool association; exit=' + str(command.get('exit_code', 'unknown'))})
-    # Preserve start order where available. A container tool may enclose its
-    # inner command; the sequence arrow makes no claim of data dependence.
+                'outcome': 'No recorded tool association; exit=' + str(command.get('exit_code', 'unknown'))}
+            for item in references:
+                add_file_reference(root, node, item)
+            nodes.append(node)
+    # Explicit HOST input receipts identify a producer command. Keep that
+    # process relation separate from exact-byte version identity: neither a
+    # matching filename nor chronology proves which file bytes were consumed.
+    command_nodes = {}
+    for node in nodes:
+        tool = by_tool.get((node['run_id'], node.get('tool_id')))
+        ids = {result['command_id'] for _, result in execution_results(tool[1].get('response'))} if tool else set()
+        if node.get('command_id'):
+            ids.add(node['command_id'])
+        for identity in ids:
+            command_nodes.setdefault(identity, []).append(node)
+    for node in nodes:
+        source_tool = by_tool.get((node['run_id'], node.get('tool_id')))
+        if not source_tool:
+            continue
+        response = source_tool[1].get('response') or {}
+        step = response.get('step', {}) if isinstance(response, dict) else {}
+        if not isinstance(step, dict):
+            continue
+        for receipt in step.get('input_artifacts', []):
+            if not isinstance(receipt, dict) or not receipt.get('command_id') or not receipt.get('path'):
+                continue
+            producers = [parent for parent in command_nodes.get(receipt['command_id'], []) if parent is not node
+                         and any(item.get('workspace_path') == receipt['path'] for item in
+                                 parent['structures'] + parent['attachments'])]
+            if len(producers) != 1:
+                continue
+            parent = producers[0]
+            if parent['id'] not in node['parents']:
+                node['parents'].append(parent['id'])
+            node.setdefault('input_receipts', []).append({
+                'path': receipt['path'], 'sandbox': receipt.get('sandbox'),
+                'producer_command_id': receipt['command_id'], 'producer_node': parent['id'],
+                'basis': 'HOST input artifact receipt; exact consumed version is not recorded'})
+    # Preserve start order where available. The sequence arrow itself makes
+    # no claim of data dependence; only input_receipts supply parent links.
     nodes.sort(key=lambda node: node.get('started_at') or '')
     goals = []
     for attempt in attempts:
@@ -179,7 +310,10 @@ def native_plan(root, attempts, operation_rows):
         if prompt.is_file():
             text = prompt.read_text(encoding='utf-8')
             goals.append(text[:1200] + ('…（原文另存）' if len(text) > 1200 else ''))
-    return {'title': '结构修改与交付报告', 'summary': '原始任务（原文节选）：\n' + '\n\n'.join(goals) if goals else '原始任务文本未保留；以原生执行证据为准。', 'nodes': nodes,
+    session = source_session(root)
+    title = session.get('title')
+    return {'title': f'{title} · 结构修改与交付报告' if title else '结构修改与交付报告',
+        'source_session': session, 'summary': '原始任务（原文节选）：\n' + '\n\n'.join(goals) if goals else '原始任务文本未保留；以原生执行证据为准。', 'nodes': nodes,
         'operations': [], 'sequence_edges': True}
 
 

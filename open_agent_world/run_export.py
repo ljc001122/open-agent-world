@@ -10,11 +10,16 @@ import shutil
 import sqlite3
 from zoneinfo import ZoneInfo
 
-from open_agent_world.run_evidence import resolve_commands
+from open_agent_world.run_evidence import resolve_commands, retained_run_outputs, run_output_reference
 
 
 def rows(connection, sql, args=()):
     return [dict(row) for row in connection.execute(sql, args)]
+
+
+def file_digest(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
 def objects(path):
@@ -226,7 +231,8 @@ def experiment_metadata(run, prompt, models, tools, *, task_id=None, repeat=None
 
 def export_run(database, output_root, *, run_id=None, label="difficult problem", manual_source=None,
                task_id=None, repeat=None, variant=None, acceptance="unknown",
-               agent_id=None, runtime_provider_id="atomsculptor.adk-team", include_legacy_views=True):
+               agent_id=None, runtime_provider_id="atomsculptor.adk-team", include_legacy_views=True,
+               include_output_files=True, artifact_root=None):
     database = Path(database).resolve()
     output_root = Path(output_root).resolve()
     if acceptance not in {"passed", "failed", "unknown"} or (repeat is not None and (type(repeat) is not int or repeat < 1)):
@@ -299,6 +305,8 @@ def export_run(database, output_root, *, run_id=None, label="difficult problem",
         for checkpoint in checkpoints:
             checkpoint["contents"] = json.loads(checkpoint.pop("contents_json") or "null")
         receipts = rows(connection, "SELECT * FROM run_tool_receipts WHERE run_id=? ORDER BY started_at", (run_id,))
+        output_records = [record for record in retained_run_outputs(connection, run_id)
+                          if record['provenance'].get('agent_id') == run['agent_id']]
         sandbox = []
         for setting in rows(connection, "SELECT key,value_json FROM application_settings WHERE key LIKE 'sandbox_history:%'"):
             for entry in json.loads(setting["value_json"]):
@@ -343,7 +351,42 @@ def export_run(database, output_root, *, run_id=None, label="difficult problem",
     write_json("experiment.json", experiment_metadata(run, prompt, model_logs, tool_logs,
         task_id=task_id, repeat=repeat, variant=variant, acceptance=acceptance))
     write_json("sandbox logs.json", sandbox)
-    commands, command_gaps = resolve_commands(sandbox, tool_logs)
+    output_items = []
+    for record in output_records:
+        item = run_output_reference(record)
+        item.update(provenance="not_collected")
+        if include_output_files:
+            from uuid import UUID
+            destination = None
+            try:
+                version = str(UUID(record['version_id']))
+                name = record['name']
+                if not name or Path(name).name != name or name in {'.', '..'} or "\\" in name:
+                    raise ValueError("Invalid retained filename")
+                assets = Path(artifact_root) if artifact_root is not None else database.parent.parent / 'assets' / 'artifacts'
+                source = assets / version / name
+                if source.is_symlink() or not source.resolve().is_relative_to(assets.resolve()):
+                    raise ValueError("Retained file escapes the artifact store")
+                if source.stat().st_size != record['size_bytes']:
+                    raise ValueError("Retained file size does not match the native record")
+                relative = f"versions/{version}/{name}"
+                destination = folder / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source, destination)
+                entry = next((entry for entry in record.get('manifest', [])
+                              if entry.get('path') == name and not entry.get('directory')), None)
+                if entry and file_digest(destination) != entry['sha256']:
+                    raise ValueError("Retained file differs from its native committed manifest")
+                item.update(path=relative, provenance="historical")
+            except (OSError, ValueError, KeyError) as exc:
+                if destination is not None:
+                    destination.unlink(missing_ok=True)
+                item.update(provenance="missing", error=type(exc).__name__)
+        output_items.append(item)
+    if output_items:
+        output_items.sort(key=lambda item: (item.get('started_at') or '', item.get('sequence') or ''))
+        write_json('run outputs.json', output_items)
+    commands, command_gaps = resolve_commands(sandbox, tool_logs, output_items)
     write_json("command evidence.json", {"schema_version": 1, "commands": commands, "gaps": command_gaps,
         "note": "Derived native evidence; raw Sandbox history and complete tool records remain separate."})
     catalog = {"schema_version": 2, "run_id": run_id,
@@ -427,6 +470,7 @@ def export_run(database, output_root, *, run_id=None, label="difficult problem",
                    "Public tool events may be redacted/truncated; flags are preserved.",
                    "Invocation archives retain redacted ADK boundary payloads, not transport-internal transformations or unavailable usage.",
                    "Model checkpoints contain only the latest request per role; Sandbox history has bounded retention."],
-        "sha256": {file.name: hashlib.sha256(file.read_bytes()).hexdigest() for file in sorted(folder.iterdir())}}
+        "sha256": {file.relative_to(folder).as_posix(): file_digest(file)
+                   for file in sorted(folder.rglob('*')) if file.is_file()}}
     write_json("manifest.json", manifest)
     return folder

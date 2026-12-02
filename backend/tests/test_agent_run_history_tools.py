@@ -320,3 +320,29 @@ for coordinate in sys.argv[1:]:
     assert sum(w["kind"] == "historical_output_unavailable" for w in denied["warnings"]) == 3
     denied_archive = archive.parent / Path(denied["archive_path"]).name
     assert not list(denied_archive.glob("attempts/*/versions"))
+
+
+
+def test_run_history_uses_the_source_conversation_session_title(runtime_client):
+    from backend.conversations.models import ConversationSessionCreate
+
+    client, _, _ = runtime_client
+    reviewer, sandbox, *_ = setup_reviewer(client)
+    source = create_node(client, 'agent')
+    conversation = create_node(client, 'conversation')
+    connect(client, source, conversation, 'participate')
+    connect(client, reviewer, source, 'agent.run_history')
+    services = client.app.state.services
+    session = client.portal.call(services.create_conversation_session, conversation['id'],
+        ConversationSessionCreate(title='T1.2 / surface', participant_ids=[source['id']]))
+    store = services.run_manager.store
+    run = store.create(agent_id=source['id'], runtime_provider_id='core.mock',
+        caller_kind='conversation', caller_id=conversation['id'], context_id=session.id)
+    store.update_status(run.run_id, RunStatus.SUCCEEDED)
+    identity = {'conversation_id': conversation['id'], 'session_id': session.id, 'title': 'T1.2 / surface'}
+    listing = call(client, reviewer, 'list_agent_runs', agent=source['id'])
+    assert listing['items'][0]['source_session'] == identity
+    receipt = call(client, reviewer, 'export_agent_run', agent=source['id'], sandbox=sandbox['id'],
+        include_sandbox_files=False)
+    assert receipt['source_session'] == identity
+    assert receipt['suggested_output_folder'].rsplit('/', 1)[-1].startswith('T1.2-surface-')

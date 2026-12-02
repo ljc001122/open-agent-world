@@ -3,27 +3,30 @@ from collections import Counter, defaultdict
 from datetime import datetime
 from graphlib import TopologicalSorter
 from html import escape
+from hashlib import file_digest, sha256
 import csv
 import json
+from math import isfinite
 import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
 from urllib.parse import quote
+from uuid import uuid4
 from zipfile import ZipFile, ZIP_DEFLATED
 
 from oaw_runtime import build_cli_parser, run_cli, resolve_output_path, display_path
-from operation_details import operations, operation_html, annotation_html, operations_markdown, explanation_complete
+from operation_details import operations, operation_html, annotation_html, operations_markdown, explanation_complete, modification_evidence, check_evidence
 from oaw_run_evidence import command_ids, resolve_commands
-from review_plan import ReviewValidationError, aliases, compile_notes
-from report_presentation import flowchart, story_html, compact_story, decision_text, operation_text, wrapped
+from review_plan import (ReviewValidationError, DATA_SUFFIXES, STRUCTURE_SUFFIXES, aliases, compile_notes,
+    is_structure_file, source_session)
+from report_presentation import flowchart, story_html, compact_story, decision_text, operation_text
 
 NATIVE_FILES = ("run.json", "tool calls.json", "model requests.json", "model thinking.json",
     "sandbox logs.json", "tool receipts.json", "events.json", "manifest.json", "prompt.txt",
     "conversation messages.json", "conversation logs.txt", "agent logs.txt", "sandbox logs.txt",
     "execution path.md", "execution checkpoint.json", "model checkpoints.json", "experiment.json",
     "command evidence.json", "record catalog.json", "timeline.jsonl", "run activity.json", "run outputs.json")
-FORMATS = {".extxyz", ".xyz", ".cif", ".vasp", ".poscar", ".pdb", ".traj", ".json"}
 
 
 def read_json(path, default=None):
@@ -64,9 +67,9 @@ def load_archive(folder):
             raise ValueError("Attempt is missing its native Run identity")
         tools = read_json(directory / "tool calls.json", [])
         raw_commands = read_json(directory / "sandbox logs.json", [])
-        commands, gaps = resolve_commands(raw_commands, tools)
         outputs = [item for item in read_json(directory / "run outputs.json", [])
                    if item.get("run_id") == run["run_id"]]
+        commands, gaps = resolve_commands(raw_commands, tools, outputs)
         for item in outputs:
             if item.get("provenance") != "historical":
                 continue
@@ -87,6 +90,7 @@ def load_archive(folder):
                 ("tool calls.json", "model requests.json", "sandbox logs.json")},
             "tools": tools, "command_gaps": gaps, "outputs": outputs,
             "activity": read_json(directory / 'run activity.json', []),
+            "thinking_file": directory / "model thinking.json",
             "models": read_json(directory / "model requests.json", []),
             "commands": commands})
     if len({a["run"]["run_id"] for a in attempts}) != len(attempts):
@@ -127,25 +131,12 @@ def destination(name, root):
     return resolve_output_path(name)
 
 
-def is_structure_file(path):
-    if path.suffix.lower() not in FORMATS:
-        return path.name.upper() in {"POSCAR", "CONTCAR"}
-    if path.suffix.lower() == ".json":
-        if path.name in NATIVE_FILES:
-            return False
-        try:
-            value = read_json(path)
-        except (ValueError, OSError):
-            return False
-        return isinstance(value, dict) and isinstance(value.get("atoms"), list)
-    return True
-
-
-def inspect_archive(folder: str, output_file: str = "review-input.json", manifest_file: str = "review-manifest.json") -> dict:
+def inspect_archive(folder: str, output_file: str = "", manifest_file: str = "") -> dict:
     """Index key structure operations and exact model-call links; no manifest editing needed."""
     root, attempts = load_archive(folder)
-    output = destination(output_file, root)
-    draft_path = destination(manifest_file, root)
+    inspection_dir = ".review-inspection/" + sha256(str(root).encode()).hexdigest()[:16]
+    output = destination(output_file or inspection_dir + "/review-input.json", root)
+    draft_path = destination(manifest_file or inspection_dir + "/review-manifest.json", root)
     if output == draft_path or output.exists() or draft_path.exists():
         raise ValueError("Use fresh, distinct inspection and manifest output files")
     records = [{"run": {k: a["run"].get(k) for k in ("run_id", "status", "started_at", "finished_at", "error", "task_id")},
@@ -157,7 +148,7 @@ def inspect_archive(folder: str, output_file: str = "review-input.json", manifes
         ("id", "exit_code", "started_at", "finished_at", "duration_seconds")} for c in a["commands"]]}
         for a in attempts]
     candidates = sorted({str(p.relative_to(root)) for p in root.rglob("*")
-        if p.is_file() and p.resolve().is_relative_to(root) and is_structure_file(p)})
+        if p.name not in NATIVE_FILES and p.is_file() and p.resolve().is_relative_to(root) and is_structure_file(p)})
     operation_rows = operations(attempts)
     compact = [{k: row[k] for k in ("short_id", "run_id", "tool_id", "action", "target_label", "result_status",
         "requested", "observed", "stated_purpose")} for row in operation_rows]
@@ -170,27 +161,7 @@ def inspect_archive(folder: str, output_file: str = "review-input.json", manifes
     # the evidence index instead of becoming a second graph/manifest to rewrite.
     draft = compile_notes(root, attempts, operation_rows,
         {'format': 'oaw.review-notes.v1', 'steps': {}})
-    by_tool = {(a['run']['run_id'], t['id']): t for a in attempts for t in a['tools']}
-    identities = aliases(attempts)
-    modification_index = []
-    for node in draft['nodes']:
-        tool = by_tool.get((node['run_id'], node.get('tool_id')), {})
-        related_models = []
-        for step, ref in identities.items():
-            if ref['run_id'] != node['run_id'] or ref['kind'] != 'model' or not tool.get('call_id'):
-                continue
-            model = next(m for a in attempts if a['run']['run_id'] == ref['run_id'] for m in a['models'] if m['id'] == ref['id'])
-            if (model.get('state') != 'returned' or model.get('role') != tool.get('role')
-                    or model.get('run_attempt') != tool.get('run_attempt')):
-                continue
-            # Link only the response that actually issued this call, not an
-            # adjacent request or a request replaying earlier calls in history.
-            if any((part.get('function_call') or {}).get('id') == tool['call_id']
-                   for response in (model.get('response') or []) if isinstance(response, dict)
-                   for part in (response.get('content') or {}).get('parts', []) if isinstance(part, dict)):
-                related_models.append(step)
-        modification_index.append({k: node[k] for k in ('step', 'title', 'outcome', 'structures') if k in node}
-            | {'model_steps': related_models})
+    modification_index = modification_evidence(attempts, draft['nodes'])
     value['modification_index'] = modification_index
     write_json(output, value)
     write_json(draft_path, draft)
@@ -202,7 +173,7 @@ def inspect_archive(folder: str, output_file: str = "review-input.json", manifes
         "modification_index": modification_index[:20], "modification_count": len(modification_index),
         "modification_index_complete": len(modification_index) <= 20,
         "index_preview_complete": len(compact) <= 20,
-        "next": "Use modification_index for a short decision summary of key steps; read linked model_steps only as needed. Call build_review with folder, output_folder and optional steps. No manifest or explanation of every read is required. Missing versions stay missing."}
+        "next": "Summarize the linked decision and the actual operation (purpose and finding). Read additional evidence only when needed, then call build_review once."}
 
 
 def validate_manifest(root, attempts, manifest):
@@ -251,7 +222,7 @@ def validate_manifest(root, attempts, manifest):
         structures = node.get("structures", [])
         if not isinstance(structures, list):
             raise ValueError("structures must be an array")
-        for item in structures:
+        for number, item in enumerate(structures):
             if item.get("provenance") not in {"historical", "collection_snapshot", "missing"}:
                 raise ValueError("Structure provenance must be explicit")
             if item.get("relation", "output") not in {"input", "output", "unchanged"}:
@@ -261,9 +232,10 @@ def validate_manifest(root, attempts, manifest):
                     raise ValueError("Missing versions cannot substitute a present file")
             else:
                 path = inside(root, item.get("path"))
-                if (path.suffix.lower() not in FORMATS and path.name.upper() not in {"POSCAR", "CONTCAR"}
+                if (path.suffix.lower() not in STRUCTURE_SUFFIXES | DATA_SUFFIXES and not is_structure_file(path)
                         and (node["run_id"], item.get("version_id"), root / item["path"]) not in retained_paths):
-                    raise ValueError("Structure previews require a supported data format; archived programs are not inputs")
+                    raise ReviewValidationError("Structure previews require a supported data format; archived programs are not inputs",
+                        f"{pointer}/structures/{number}/path", node=identity, file=item["path"])
         # The inspection and build paths must agree on file classification.
         # A statistics JSON is still useful evidence, but has no atom preview.
         attachments = node.get("attachments", [])
@@ -273,7 +245,8 @@ def validate_manifest(root, attempts, manifest):
         node["attachments"] = list(attachments)
         for item in structures:
             source = inside(root, item["path"]) if item.get("path") else None
-            if source and source.is_file() and not is_structure_file(source):
+            if ((source and not is_structure_file(source))
+                    or (not source and PurePosixPath(item.get("workspace_path", "")).suffix.lower() in DATA_SUFFIXES)):
                 node["attachments"].append({**item, "file_kind": "data_attachment"})
             else:
                 node["structures"].append(item)
@@ -292,11 +265,90 @@ def validate_manifest(root, attempts, manifest):
     return sorted(nodes, key=lambda n: order.index(n["id"]))
 
 
-def structure_story(nodes, operation_rows):
+def saved_geometries(root, nodes):
+    """Read archived coordinates for comparison. Never execute an archived script."""
+    geometries = {}
+    for node in nodes:
+        for item in node['structures']:
+            path = item.get('path')
+            if not path or path in geometries:
+                continue
+            source = inside(root, path)
+            geometries[path] = None
+            if not source.is_file():
+                continue
+            try:
+                if source.suffix.lower() == '.json':
+                    atoms = load_atom_document(source)
+                else:
+                    from structure_image import _load_atoms
+                    atoms = _load_atoms(str(source.parent), source.name)
+                if not isinstance(atoms, dict):
+                    geometries[path] = atoms
+            except (OSError, ValueError, TypeError, KeyError, ImportError):
+                continue  # Full preview diagnostics are recorded by the renderer.
+    return geometries
+
+
+def load_atom_document(path):
+    from ase import Atoms
+    doc = read_json(path)
+    return Atoms([a["symbol"] for a in doc["atoms"]],
+        positions=[[a["x"], a["y"], a["z"]] for a in doc["atoms"]], cell=doc.get("cell"), pbc=doc.get("pbc", False))
+
+
+def same_geometry(first, second):
+    if first is None or second is None:
+        return False
+    import numpy as np
+    return (np.array_equal(first.numbers, second.numbers) and np.array_equal(first.pbc, second.pbc)
+        and np.allclose(first.cell, second.cell, rtol=0, atol=1e-7)
+        and np.allclose(first.positions, second.positions, rtol=0, atol=1e-7))
+
+
+def finite_geometry(atoms):
+    return all(map(isfinite, atoms.positions.flat)) and all(map(isfinite, atoms.cell.array.flat))
+
+
+def structure_difference(before, after, geometries):
+    if len(before) != 1 or len(after) != 1:
+        return {}
+    first, second = (geometries.get(group[0].get('path')) for group in (before, after))
+    if first is None or second is None or not finite_geometry(first) or not finite_geometry(second):
+        return {}
+    import numpy as np
+    delta = {}
+    if first.get_chemical_formula() != second.get_chemical_formula():
+        delta['composition'] = [first.get_chemical_formula(), second.get_chemical_formula()]
+    if not np.allclose(first.cell, second.cell, rtol=0, atol=1e-7):
+        delta['cell_vectors_A'] = [atoms.cell.array.round(6).tolist() for atoms in (first, second)]
+    if not np.array_equal(first.pbc, second.pbc):
+        delta['pbc'] = [atoms.pbc.tolist() for atoms in (first, second)]
+    if np.array_equal(first.numbers, second.numbers):
+        movement = second.positions - first.positions
+        moved = np.where(np.linalg.norm(movement, axis=1) > 1e-7)[0]
+        if len(moved):
+            delta['changed_row_count'] = len(moved)
+            delta['correspondence'] = 'Saved row comparison only; stable atom identity is not recorded. Do not interpret this as physical atom motion.'
+            if np.allclose(movement, movement[0], rtol=0, atol=1e-7):
+                delta['common_coordinate_shift_A'] = movement[0].round(6).tolist()
+            elif len(moved) <= 4:
+                delta['row_differences_by_saved_index'] = [
+                    {'index': int(i), 'element': str(second.symbols[i]), 'translation_A': movement[i].round(6).tolist()}
+                    for i in moved]
+    return delta
+
+
+def structure_story(nodes, operation_rows, geometries=None, *, available_only=False):
     """Saved structures alternate with short, evidence-backed action summaries."""
     by_tool = {(row['run_id'], row['tool_id']): row for row in operation_rows}
     entries, seen = [], set()
+    previous_frame = set()
+    previous_atoms = []
+    geometries = geometries or {}
     used_ids = {node['id'] for node in nodes}
+    historical_runs = {node['run_id'] for node in nodes for item in node['structures']
+                       if item.get('provenance') == 'historical' and geometries.get(item.get('path')) is not None}
     for node in nodes:
         row = by_tool.get((node['run_id'], node.get('tool_id')), {})
         note = row.get('annotation') or node.get('annotation', {})
@@ -307,14 +359,23 @@ def structure_story(nodes, operation_rows):
             # A process with no declared geometry is an action, not a new frame.
             if item['provenance'] == 'missing' and 'relation' not in item:
                 continue
-            key = (item.get('path'), item['provenance'])
+            if available_only and (geometries.get(item.get('path')) is None or
+                    item['provenance'] == 'collection_snapshot' and node['run_id'] in historical_runs):
+                continue  # Current snapshots stay in records, never interleaved into retained history.
+            key = (item.get('content_digest') or item.get('path'), item['provenance'])
             if relation == 'output':
-                outputs.append(item)
+                current = geometries.get(item.get('path'))
+                if (item.get('content_digest') and key in previous_frame
+                        or any(same_geometry(current, old) for old in previous_atoms)):
+                    unchanged.append(item)
+                else:
+                    outputs.append(item)
             elif relation == 'unchanged' and any(entry['kind'] == 'structure' for entry in entries):
                 unchanged.append(item)
             elif item.get('path') is None or key not in seen:
                 inputs.append(item)
         def frame(items):
+            nonlocal previous_frame, previous_atoms
             if not items:
                 return
             number = sum(entry['kind'] == 'structure' for entry in entries) + 1
@@ -324,11 +385,14 @@ def structure_story(nodes, operation_rows):
             used_ids.add(frame_id)
             entries.append({'id': frame_id, 'kind': 'structure', 'title': f'结构 S{number}',
                 'structures': items, **identity})
-            seen.update((item.get('path'), item['provenance']) for item in items if item.get('path'))
+            previous_frame = {(item.get('content_digest') or item['path'], item['provenance']) for item in items if item.get('path')}
+            seen.update(previous_frame)
+            previous_atoms = [geometries.get(item.get('path')) for item in items]
         frame(inputs)
         entries.append({'id': node['id'], 'kind': 'action', 'title': node['title'], **identity,
-            'reasoning_summary': note.get('purpose') or row.get('stated_purpose') or '',
-            'summary_basis': note.get('basis', 'stated' if row.get('stated_purpose') else 'unknown'),
+            'reasoning_summary': note.get('purpose', ''),
+            'summary_basis': note.get('basis', 'unknown'),
+            'operation_summary': note.get('finding') or '',
             'summary_evidence': note.get('evidence', []),
             'structures': unchanged,
             'result': node.get('outcome', ''), 'native_status': node['native_status']})
@@ -336,19 +400,119 @@ def structure_story(nodes, operation_rows):
     return entries
 
 
-def export_story(output, entries):
+def final_scientific_acceptance(attempts):
+    if attempts:
+        latest = attempts[-1]
+        for event in reversed(latest.get("activity", [])):
+            detail = event.get("detail") or {}
+            if (event.get("run_id") == latest["run"]["run_id"] and detail.get("workflow_event") == "modelling_stage"
+                    and detail.get("stage") == "deliver" and detail.get("next_stage") == "complete"):
+                value = detail.get("scientific_acceptance")
+                return value if isinstance(value, dict) and value.get("status") in {"partial", "covered"} else None
+    return None
+
+
+def review_transitions(attempts, nodes, rows, geometries):
+    """Pair the visible geometry steps with nearby native observations and source evidence."""
+    story = compact_story(structure_story(nodes, rows, geometries, available_only=True))
+    native_tools = {(a['run']['run_id'], t['id']): t for a in attempts for t in a['tools']}
+    checks = []
+    for node in nodes:
+        tool = native_tools.get((node['run_id'], node.get('tool_id')), {})
+        evidence = check_evidence(tool)
+        if evidence.get('observations') or node.get('kind') in {'validation', 'delivery'} and evidence:
+            checks.append({'step': node['step'], 'kind': node.get('kind'), **evidence})
+    check_index = {c['step']: c for c in checks}
+    ordinal = {node['step']: i for i, node in enumerate(nodes) if node.get('step')}
+
+    def observations_between(start, stop, run_id):
+        return [check_index[n['step']] for n in nodes[start:stop]
+            if n.get('run_id') == run_id and n.get('step') in check_index]
+
+    steps = [entry['step'] for entry in story if entry['kind'] == 'action' and entry.get('step')]
+    selected = {step for step in steps}
+    # Reuse the same model/operation links used by the raw evidence index.
+    evidence = {e['step']: e for e in modification_evidence(attempts,
+        [node for node in nodes if node.get('step') in selected])}
+    previous, previous_index, transitions = [], -1, []
+    for i, entry in enumerate(story):
+        if entry['kind'] == 'structure':
+            previous = entry['structures']
+            continue
+        step = entry.get('step')
+        if step not in evidence:
+            continue
+        index = ordinal[step]
+        following = story[i + 1]['structures']
+        record = evidence[step]
+        compact = {k: record[k] for k in ('step', 'model_steps', 'source_step', 'execution', 'edit_count', 'script_edits', 'script', 'action_context') if k in record}
+        compact['decisions'] = record['decisions'][:1]  # Retain both head and tail; the final action often follows protocol repair.
+        for key, structures in (('before', previous), ('after', following)):
+            compact[key] = [({k: item[k] for k in ('workspace_path', 'path', 'provenance', 'version_id') if k in item}
+                | ({'formula': atoms.get_chemical_formula()} if (atoms := geometries.get(item.get('path'))) is not None else {}))
+                for item in structures[:4]]
+        compact['structure_difference'] = structure_difference(previous, following, geometries)
+        compact['preceding_checks'] = observations_between(max(0, previous_index), index, entry['run_id'])[-3:]
+        if step in check_index:
+            compact['execution_checks'] = check_index[step]
+        transitions.append(compact)
+        previous_index = index
+    if transitions:
+        last = transitions[-1]
+        run_id = nodes[ordinal[last['step']]]['run_id']
+        last['subsequent_checks'] = observations_between(previous_index + 1, len(nodes), run_id)[-3:]
+    return transitions
+
+
+def validate_transition_notes(attempts, transitions, rows, nodes):
+    identities = aliases(attempts)
+    transition_steps = {row["step"] for row in transitions}
+    annotations = {row['short_id']: row['annotation'] for row in rows}
+    annotations.update({n['step']: n['annotation'] for n in nodes if not n.get('tool_id') and n.get('annotation')})
+    issues = []
+    for transition in transitions:
+        step = transition['step']
+        note = annotations.get(step, {})
+        cited = note.get('evidence', [])
+        path = '/steps/' + step
+        finding = note.get('finding', '').strip()
+        if not finding or identities[step] not in cited:
+            issues.append({'path': path + '/finding', 'message': 'Describe the actual operation and result, and cite ' + step})
+        decisions = {item['step'] for item in transition['decisions']}
+        checks = {item['step'] for item in transition['preceding_checks'] if item.get('observations') or item.get('measurement_issues')}
+        context = transition.get('action_context', {})
+        stated = {step} if context.get('reason') or context.get('rewrite_reason') else set()
+        inferred = {step} if context else set()
+        if note.get('basis') in {'stated', 'inferred'}:
+            required = decisions | stated if note['basis'] == 'stated' else decisions | checks | inferred
+            if not note.get('purpose', '').strip() or not any(identities[ref] in cited for ref in required):
+                issues.append({'path': path + '/purpose', 'message': 'Summarize the reason using linked decision/check evidence',
+                    'available_evidence': sorted(required), 'read_requests': [
+                        {'step': ref, 'view': 'transition' if ref in transition_steps else 'native'}
+                        for ref in sorted(required)]})
+    if issues:
+        error = ReviewValidationError('Complete the listed story transitions with supported explanations', issues[0]['path'])
+        error.issues = issues
+        raise error
+
+
+def export_story(output, entries, acceptance=None):
     """Flat rows and original file links for figures/tables in a later article."""
     write_json(output / 'trajectory.json', {'schema_version': 1, 'entries': entries,
+        **({"scientific_acceptance": acceptance} if acceptance else {}),
         'note': 'Recorded order, not inferred causality. Collection snapshots are not preserved historical versions.'})
     fields = ['order', 'kind', 'step', 'operation', 'reasoning_summary', 'summary_basis', 'result',
         'file', 'preview', 'provenance', 'version_id', 'atom_count', 'elements', 'cell', 'pbc', 'run_id', 'tool_id', 'command_id']
+    if acceptance:
+        fields += ["task_acceptance", "task_qualification"]
     with (output / 'trajectory.csv').open('w', encoding='utf-8-sig', newline='') as stream:
         writer = csv.DictWriter(stream, fieldnames=fields)
         writer.writeheader()
         for ordinal, entry in enumerate(entries, 1):
             for item in entry.get('structures') or [{}]:
                 saved = item.get('structure_summary', {})
-                writer.writerow({'order': ordinal, 'kind': entry['kind'], 'operation': entry['title'],
+                writer.writerow({**({"task_acceptance": acceptance["status"], "task_qualification": acceptance.get("summary", "")}
+                                    if acceptance else {}), 'order': ordinal, 'kind': entry['kind'], 'operation': entry.get('operation_summary') or entry['title'],
                     **{key: entry.get(key, '') for key in ('step', 'reasoning_summary', 'summary_basis', 'result', 'run_id', 'tool_id', 'command_id')},
                     'file': item.get('copied_file', ''), 'preview': item.get('preview', ''), 'provenance': item.get('provenance', ''),
                     'version_id': item.get('version_id', ''),
@@ -422,16 +586,30 @@ def update_review_notes(folder: str, notes_file: str, updates: dict) -> dict:
         'next': 'Build once to render changed notes in a fresh folder. Routine-read annotations are optional; previously built reports are unchanged.'}
 
 
-def read_review_step(folder: str, step: str, pointer: str = "", offset: int = 0, limit: int = 6000) -> dict:
-    """Read one native tool/model/command by short ID and JSON pointer, not a log dump."""
-    _, attempts = load_archive(folder)
+def read_review_step(folder: str, step: str, pointer: str = "", offset: int = 0, limit: int = 6000,
+                     view: str = "native") -> dict:
+    """Read a native record or the evidence for one visible structure transition."""
+    root, attempts = load_archive(folder)
     reference = aliases(attempts).get(step)
-    if not reference:
-        raise ReviewValidationError('Unknown evidence short ID', '/step', available_evidence=list(aliases(attempts)))
+    if reference is None:
+        raise ReviewValidationError('Use a short ID from the inspection result', '/step', step=step)
     if offset < 0 or not 1 <= limit <= 24000:
         raise ReviewValidationError('offset >= 0 and 1 <= limit <= 24000', '/limit')
-    attempt = next(a for a in attempts if a['run']['run_id'] == reference['run_id'])
-    value = next(r for r in attempt[{'tool': 'tools', 'model': 'models', 'command': 'commands'}[reference['kind']]] if r['id'] == reference['id'])
+    if view == 'transition':
+        rows = operations(attempts)
+        draft = compile_notes(root, attempts, rows, {'format': 'oaw.review-notes.v1'})
+        nodes = validate_manifest(root, attempts, draft)
+        records = review_transitions(attempts, nodes, rows, saved_geometries(root, nodes))
+        value = next((item for item in records if item['step'] == step), None)
+        if value is None:
+            raise ReviewValidationError('This record has no visible structure transition; read its native payload instead',
+                '/step', step=step, retry_arguments={'folder': folder, 'step': step, 'view': 'native',
+                    'offset': offset, 'limit': limit})
+    elif view == 'native':
+        attempt = next(a for a in attempts if a['run']['run_id'] == reference['run_id'])
+        value = next(r for r in attempt[{'tool': 'tools', 'model': 'models', 'command': 'commands'}[reference['kind']]] if r['id'] == reference['id'])
+    else:
+        raise ReviewValidationError('Use native or transition', '/view')
     if pointer:
         if not pointer.startswith('/'):
             raise ReviewValidationError('Use a JSON pointer beginning with /', '/pointer')
@@ -440,7 +618,10 @@ def read_review_step(folder: str, step: str, pointer: str = "", offset: int = 0,
                 key = component.replace('~1', '/').replace('~0', '~')
                 value = value[int(key)] if isinstance(value, list) else value[key]
         except (KeyError, IndexError, TypeError, ValueError):
-            raise ReviewValidationError('Pointer not found in this record', '/pointer', step=step, pointer=pointer)
+            keys = list(value)[:16] if isinstance(value, dict) else []
+            raise ReviewValidationError('Pointer not found in this record. Read the native record without a pointer.',
+                '/pointer', step=step, pointer=pointer, available_keys=keys,
+                retry_arguments={'folder': folder, 'step': step, 'view': view, 'offset': 0, 'limit': limit})
     text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, indent=2)
     end = min(offset + limit, len(text))
     return {'step': step, 'reference': reference, 'pointer': pointer, 'text': text[offset:end],
@@ -448,7 +629,7 @@ def read_review_step(folder: str, step: str, pointer: str = "", offset: int = 0,
 
 
 def build_review(folder: str, manifest_file: str = "", output_folder: str = "review-output",
-                 steps: dict | None = None, summary: str = "") -> dict:
+                 steps: dict | None = None, summary: str = "", require_story: bool = False) -> dict:
     """Build structure → short decision/action → structure, with article data files."""
     root, attempts = load_archive(folder)
     if manifest_file and (steps is not None or summary):
@@ -461,6 +642,10 @@ def build_review(folder: str, manifest_file: str = "", output_folder: str = "rev
     nodes = validate_manifest(root, attempts, manifest)
     operation_rows = operations(attempts, manifest.get("operations"))
     operation_by_tool = {(row["run_id"], row["tool_id"]): row for row in operation_rows}
+    geometries = saved_geometries(root, nodes)
+    transitions = review_transitions(attempts, nodes, operation_rows, geometries) if require_story else []
+    if require_story:
+        validate_transition_notes(attempts, transitions, operation_rows, nodes)
     output = destination(output_folder, root)
     if output.exists():
         raise ValueError("Use a fresh output directory separate from the source archive")
@@ -511,7 +696,7 @@ def build_review(folder: str, manifest_file: str = "", output_folder: str = "rev
     for ordinal, node in enumerate(nodes, 1):
         for number, item in enumerate(node["attachments"], 1):
             if item["provenance"] == "missing":
-                warnings.append({"node": node["id"], "kind": "missing_version", "note": item.get("note", "")})
+                warnings.append({"node": node["id"], "kind": "missing_data_attachment", "note": item.get("note", "")})
                 continue
             source = inside(root, item["path"])
             if not source.is_file():
@@ -524,7 +709,10 @@ def build_review(folder: str, manifest_file: str = "", output_folder: str = "rev
             item.update(available=True, copied_file=str(copied.relative_to(output)), file_kind="data_attachment")
         for number, item in enumerate(node["structures"], 1):
             if item["provenance"] == "missing":
-                warnings.append({"node": node["id"], "kind": "missing_version", "note": item.get("note", "")})
+                if "relation" in item or not simple:
+                    kind = ("unversioned_structure_reference" if item.get("relation") in {"input", "unchanged"}
+                        else "missing_version")
+                    warnings.append({"node": node["id"], "kind": kind, "note": item.get("note", "")})
                 continue
             source = inside(root, item["path"])
             if not source.is_file():
@@ -534,7 +722,7 @@ def build_review(folder: str, manifest_file: str = "", output_folder: str = "rev
             if source in rendered_files:
                 original = rendered_files[source]
                 item.update({k: original[k] for k in ('available', 'copied_file', 'preview_kind',
-                    'structure_summary', 'render_input', 'render_conversion') if k in original})
+                    'structure_summary', 'render_input', 'render_conversion', 'content_digest') if k in original})
                 if source in render_queue:
                     render_queue[source][2].append(item)
                 continue
@@ -544,7 +732,10 @@ def build_review(folder: str, manifest_file: str = "", output_folder: str = "rev
             copied = output / "structures" / name
             copied.parent.mkdir(exist_ok=True)
             shutil.copy2(source, copied)
-            item.update(available=True, copied_file=str(copied.relative_to(output)), preview_kind="saved_file_render_not_ui_capture")
+            with copied.open('rb') as stream:
+                digest = file_digest(stream, 'sha256').hexdigest()
+            item.update(available=True, copied_file=str(copied.relative_to(output)),
+                content_digest=digest, preview_kind="saved_file_render_not_ui_capture")
             preview = output / "previews" / f"S{ordinal:03d}-{number:02d}.png"
             try:
                 # The package includes the original maintained structure-image
@@ -556,25 +747,29 @@ def build_review(folder: str, manifest_file: str = "", output_folder: str = "rev
                     # Native Atom Structure JSON is data, not an ASE database.
                     # Keep the original file; a labelled format-only rendering
                     # intermediate preserves its supplied coordinates/cell.
-                    from ase import Atoms
                     from ase.io import write
-                    doc = read_json(copied)
-                    atoms = Atoms([a["symbol"] for a in doc["atoms"]],
-                        positions=[[a["x"], a["y"], a["z"]] for a in doc["atoms"]],
-                        cell=doc.get("cell"), pbc=doc.get("pbc", False))
+                    atoms = geometries.get(item['path'])
+                    if atoms is None:
+                        atoms = load_atom_document(copied)
                     render_input = output / "render-inputs" / f"S{ordinal:03d}-{number:02d}.extxyz"
                     render_input.parent.mkdir(exist_ok=True)
                     write(render_input, atoms, format="extxyz")
                     item["render_input"] = str(render_input.relative_to(output))
                     item["render_conversion"] = "Native JSON coordinates/cell only; format conversion for preview, not a historical original."
-                saved_atoms = _load_atoms(str(render_input.parent), render_input.name)
+                saved_atoms = geometries.get(item['path'])
+                if saved_atoms is None:
+                    saved_atoms = _load_atoms(str(render_input.parent), render_input.name)
                 if isinstance(saved_atoms, dict):
                     raise ValueError(saved_atoms["error"])
+                if not finite_geometry(saved_atoms):
+                    raise ValueError("Saved structure has non-finite coordinates or cell vectors")
                 item["structure_summary"] = {"atom_count": len(saved_atoms),
                     "elements": dict(Counter(saved_atoms.get_chemical_symbols())),
                     "cell": saved_atoms.cell.array.tolist(), "cell_lengths": saved_atoms.cell.lengths().tolist(),
                     "pbc": saved_atoms.pbc.tolist(), "source": "saved_file_metadata_no_calculation"}
                 bounds = structure_bounds(saved_atoms, rotation)
+                if not all(map(isfinite, bounds)):
+                    raise ValueError("Saved structure has non-finite preview bounds")
                 render_queue[source] = (saved_atoms, preview, [item], bounds, node["id"])
             except Exception as exc:
                 warnings.append({"node": node["id"], "kind": "preview_unavailable", "message": str(exc)})
@@ -619,8 +814,13 @@ def build_review(folder: str, manifest_file: str = "", output_folder: str = "rev
             explanation += '<p><a href="#op-' + operation["short_id"].replace(":", "-") + '">查看本次操作的对象、范围和实际反馈</a></p>'
         rows.append(f'<section id="details-{node["id"]}"><h2>{escape(node["title"])}</h2><p class="status">{escape(node["native_status"])}</p><p>{escape(str(node.get("outcome", "")))}</p>'
             + explanation + ''.join(fragments) + '<details><summary>原始证据身份</summary><pre>' + escape(json.dumps(evidence, ensure_ascii=False, indent=2)) + '</pre></details></section>')
-    story = structure_story(nodes, operation_rows)
-    export_story(output, story)
+    story = structure_story(nodes, operation_rows, geometries, available_only=require_story)
+    if require_story:
+        warnings.extend({"kind": "transition_reason_unknown", "step": entry["step"]}
+                        for entry in story if entry["kind"] == "action" and entry["summary_basis"] == "unknown")
+        write_json(output / 'transition-evidence.json', transitions)
+    acceptance = final_scientific_acceptance(attempts)
+    export_story(output, story, acceptance)
     svg, mermaid = flowchart(story, image_root=output)
     (output / "flowchart.svg").write_text(svg, encoding="utf-8")
     (output / "flowchart.mmd").write_text(mermaid, encoding="utf-8")
@@ -645,13 +845,29 @@ def build_review(folder: str, manifest_file: str = "", output_folder: str = "rev
         timeline.append(f'<details><summary>尝试 {ordinal} · {escape(attempt["run"]["run_id"])} · {len(attempt["tools"])} 工具调用</summary>' + tools
             + ''.join(requests) + host_progress + link(prefix + '/tool calls.json', '完整工具参数/回执') + ' · ' + link(prefix + '/model requests.json', '完整模型输入/响应') + '</details>')
     stats = statistics(attempts)
+    structure_items = [item for node in nodes for item in node["structures"]]
+    preview_count = sum(bool(item.get("preview")) for item in structure_items)
+    preview_status = "not_applicable"
+    if structure_items:
+        preview_status = ("complete" if preview_count == len(structure_items)
+                          else "partial" if preview_count else "unavailable")
     report = {"schema_version": 2, "title": str(manifest.get("title", "Modelling review")),
+        "source_session": manifest.get("source_session") or source_session(root),
         "summary": str(manifest.get("summary", "")), "statistics": stats, "nodes": nodes, "operations": operation_rows, "warnings": warnings,
         "provenance_note": "Retained writes use the native Run and command version record. Legacy file attributions and reviewer annotations are recorded separately.",
         "preview_note": "Previews render saved files now; no archived program or scientific calculation was executed.",
-        "story": story, "annotations_optional": simple,
-        "explanation_status": "optional" if simple else "complete" if not unexplained and not unexplained_commands else "incomplete",
+        "preview_status": preview_status,
+        "story": story, "annotations_optional": simple and not require_story,
+        "explanation_status": ("complete" if transitions else "records_only") if require_story else "optional" if simple else "complete" if not unexplained and not unexplained_commands else "incomplete",
         "sequence_note": "Dashed arrows indicate recorded order only, not data derivation."}
+    if acceptance:
+        report["scientific_acceptance"] = acceptance
+    qualification = str((acceptance or {}).get("summary") or "")
+    if report['explanation_status'] == 'records_only':
+        declared = [item for node in nodes for item in node['structures'] if item.get('workspace_path') or item.get('path')]
+        report['records_only_reason'] = ('historical_structure_unavailable' if declared else 'no_saved_structure')
+        report['records_only_note'] = ("No retained historical structure can be shown; available collection snapshots stay labelled in records."
+            if declared else "No structure save is recorded; there is no evidenced historical preview to recover.")
     write_json(output / "review.json", report)
     (output / "操作说明.md").write_text(operations_markdown(operation_rows), encoding="utf-8")
     shutil.copy2(Path(__file__).with_name('report.css'), output / 'report.css')
@@ -659,6 +875,8 @@ def build_review(folder: str, manifest_file: str = "", output_folder: str = "rev
     html += '<title>' + escape(report['title']) + '</title><link rel="stylesheet" href="report.css"></head><body><div class="page">'
     document_head = html
     html += '<header><h1>' + escape(report['title']) + '</h1></header><main id="sequence">'
+    if qualification:
+        html += '<p>' + escape(qualification) + '</p>'
     html += story_html(story) if compact_story(story) else '<p>未保留可展示的结构，详见完整记录。</p>'
     html += '</main><footer>' + link('records.html', '完整记录与文件来源') + link('review.zip', '报告 ZIP') + link('trajectory.csv', '数据 CSV') + link('flowchart.svg', '流程图 SVG') + '</footer></div></body></html>'
     (output / "index.html").write_text(html, encoding="utf-8")
@@ -675,12 +893,14 @@ def build_review(folder: str, manifest_file: str = "", output_folder: str = "rev
         '图片为保存文件预览；缺失历史版本不补造。']
     (output / "README.md").write_text('\n'.join(markdown) + '\n', encoding="utf-8")
     story_markdown = [f'# {report["title"]}', '']
+    if qualification:
+        story_markdown.extend([qualification, ""])
     for index, entry in enumerate(compact_story(story)):
         if index:
             story_markdown += ['↓', '']
         if entry['kind'] == 'action':
-            story_markdown += ['思考：' + ' '.join(wrapped(decision_text(entry), 100, 2)), '',
-                '操作：' + ' '.join(wrapped(operation_text(entry), 100, 2)), '']
+            story_markdown += ['思考：' + decision_text(entry), '',
+                '操作：' + operation_text(entry), '']
         else:
             for item in entry['structures']:
                 if item.get('preview'):
@@ -695,11 +915,290 @@ def build_review(folder: str, manifest_file: str = "", output_folder: str = "rev
             bundle.write(path, str(path.relative_to(output)))
     return {"report": display_path(output / "index.html"), "flowchart": display_path(output / "flowchart.svg"),
         "story": display_path(output / '结构演变.md'), "data_csv": display_path(output / 'trajectory.csv'), "data_json": display_path(output / 'trajectory.json'),
-        "bundle": display_path(archive), "operations": len(operation_rows), "unexplained_operations": len(unexplained), "nodes": len(nodes), "previews": sum(bool(s.get('preview')) for n in nodes for s in n['structures']),
+        "bundle": display_path(archive), "runs": [attempt["run"]["run_id"] for attempt in attempts],
+        "source_session": report["source_session"], "operations": len(operation_rows), "unexplained_operations": len(unexplained), "nodes": len(nodes), "previews": preview_count, "preview_status": preview_status,
         "warnings": warnings, "statistics": stats, 'explanation_status': report['explanation_status'],
+        **({key: report[key] for key in ('records_only_reason', 'records_only_note')} if 'records_only_reason' in report else {}),
         'remaining_steps': [] if simple else [row['short_id'] for row in operation_rows if not explanation_complete(row)],
         'remaining_command_steps': [] if simple else unexplained_commands,
         'next': 'Deliver the report, structure files/images and trajectory data. Missing historical structures or optional summaries do not require rebuilding or annotating every tool call.'}
+
+
+def batch_error(error):
+    return {"message": str(error), "issues": getattr(error, "issues", [])}
+
+
+def transition_index(record):
+    """Keep ordinary inspection within a short native tool response."""
+    entry = {key: record[key] for key in ('step', 'source_step') if key in record}
+    entry['decision_steps'] = [item['step'] for item in record['decisions']]
+    entry['before'] = [item.get('formula') or item.get('provenance') for item in record['before']]
+    entry['after'] = [item.get('formula') or item.get('provenance') for item in record['after']]
+    if record['structure_difference']:
+        entry['geometry_facts'] = {
+            k: v for k, v in record['structure_difference'].items() if k != 'cell_vectors_A'}
+        if record['structure_difference'].get('cell_vectors_A'):
+            entry['geometry_facts']['cell_changed'] = True
+    for key in ('preceding_checks', 'subsequent_checks'):
+        if record.get(key):
+            entry[key] = [item['step'] for item in record[key]]
+    entry['read_requests'] = {'transition': {'step': record['step'], 'view': 'transition'},
+        'decisions': [{'step': item['step'], 'view': 'native'} for item in record['decisions']]}
+    if record.get('preceding_checks'):
+        entry['read_requests']['checks'] = [{'step': item['step'], 'view': 'native'} for item in record['preceding_checks']]
+    if context := record.get('action_context'):
+        entry['action_context'] = {key: value[:240] for key in ('question', 'rewrite_reason', 'expected_output')
+                                   if isinstance(value := context.get(key), str)}
+        if isinstance(assessment := context.get('previous_assessment'), dict):
+            entry['action_context']['previous_assessment'] = {
+                key: value[:180] for key in ('hypothesis', 'measurement') if isinstance(value := assessment.get(key), str)}
+    if record['decisions']:
+        decision = record['decisions'][0]
+        excerpt = decision.get('decision_excerpt', '')
+        entry['decision'] = {'step': decision['step'], 'excerpt': excerpt if len(excerpt) <= 380
+                            else excerpt[:180] + ' […] ' + excerpt[-180:]}
+    if calls := record.get('script', {}).get('calls'):
+        entry['observed_source_calls'] = calls[:8]
+    groups = ('preceding_checks', 'execution_checks', 'subsequent_checks')
+    observations = []
+    for key in groups:
+        checks = record.get(key) or []
+        for check in (checks if isinstance(checks, list) else [checks]):
+            if measured := [text[:160] for text in check.get('observations', [])[:2] if isinstance(text, str)]:
+                observations.append({'step': check['step'], 'observations': measured})
+    if observations:
+        entry['measured_evidence'] = observations[-3:]
+    return entry
+
+
+TRANSITION_PAGE_CHARS = 5600
+
+
+def archive_sources(archives, archive_index):
+    if archive_index:
+        if archives is not None:
+            raise ValueError("Supply archives or archive_index")
+        archives = read_json(inside(Path.cwd().resolve(), archive_index))
+    if not isinstance(archives, dict) or not archives:
+        raise ValueError("Supply exported folders by task label or the archive_index returned by inspect_batch")
+    return archives
+
+
+def inspect_batch(archives: dict | None = None, start: int = 0, limit: int = 1,
+                  view: str = "index", step_offset: int = 0, evidence_file: str = "", archive_index: str = "") -> dict:
+    """Read a page of exported tasks and retain their paths for later pages and builds."""
+    if start < 0 or not 1 <= limit <= 5:
+        raise ValueError("start must be non-negative and limit must be between 1 and 5")
+    if view not in {"index", "evidence"} or step_offset < 0:
+        raise ValueError("Use view=index or view=evidence and a non-negative step_offset.")
+    archives = archive_sources(archives, archive_index)
+    if not archive_index and all(isinstance(folder, str) for folder in archives.values()):
+        roots = {label: Path(folder).resolve() for label, folder in archives.items()}
+        index_name = f".review-inspection/batch-{uuid4().hex}.json"
+        candidate = (Path.cwd() / index_name).resolve()
+        if not any(candidate.is_relative_to(root) or root.is_relative_to(candidate) for root in roots.values()):
+            index_path = resolve_output_path(index_name)
+            write_json(index_path, {label: str(root) for label, root in roots.items()})
+            archive_index = display_path(index_path)
+    index_receipt = {"archive_index": archive_index} if archive_index else {}
+    page = list(archives.items())[start:start + limit]
+    results = {}
+    # Reserve room for task metadata in the normal CLI result window.
+    remaining = TRANSITION_PAGE_CHARS
+    for task_offset, (label, folder) in enumerate(page, start):
+        try:
+            if not isinstance(folder, str):
+                raise ValueError("Each archive value must be an exported folder path")
+            cache = evidence_file if task_offset == start else ""
+            root = Path(folder).resolve(strict=True)
+            inspection = Path(".review-inspection") / sha256(str(root).encode()).hexdigest()[:16]
+            if cache:
+                cached_path = inside(Path.cwd().resolve(), cache)
+                if cached_path.parent != (Path.cwd() / inspection).resolve() or cached_path.is_relative_to(root):
+                    raise ValueError("Use the evidence_file returned for this task")
+                snapshot = read_json(cached_path)
+                if not isinstance(snapshot, dict) or snapshot.get("archive") != str(root) or not isinstance(snapshot.get("transitions"), list):
+                    raise ValueError("Use the transition evidence file returned for this archive")
+            else:
+                signature = sha256(json.dumps([(str(f.relative_to(root)), f.stat().st_size, f.stat().st_mtime_ns)
+                    for f in sorted(root.rglob('*')) if f.is_file()], ensure_ascii=False).encode()).hexdigest()[:24]
+                saved_cache = inside(Path.cwd().resolve(), str(inspection / ("snapshot-" + signature + ".json")))
+                if saved_cache.is_file() and not saved_cache.is_relative_to(root):
+                    cache = display_path(saved_cache)
+                    snapshot = read_json(saved_cache)
+                else:
+                    snapshot = None
+            if not cache:
+                root, attempts = load_archive(folder)
+                rows = operations(attempts)
+                draft = compile_notes(root, attempts, rows, {'format': 'oaw.review-notes.v1'})
+                nodes = validate_manifest(root, attempts, draft)
+                snapshot = {"scientific_acceptance": final_scientific_acceptance(attempts),
+                            "archive": str(root), "title": draft["title"], "source_session": draft["source_session"],
+                            "transitions": review_transitions(attempts, nodes, rows, saved_geometries(root, nodes)),
+                            "deliveries": [{"step": row["short_id"], "structure_path": (tool.get("arguments") or {}).get("structure_path"),
+                                "target": (tool.get("arguments") or {}).get("target"),
+                                "revision": (tool.get("response") or {}).get("revision"),
+                                "readback_check": (tool.get("response") or {}).get("readback_check")}
+                                for attempt in attempts for tool in attempt["tools"]
+                                if tool.get("name") == "run_delivery_step" and isinstance(tool.get("response"), dict)
+                                for row in rows if row.get("tool_id") == tool.get("id")]}
+                if not saved_cache.is_relative_to(root):
+                    saved_cache.parent.mkdir(parents=True, exist_ok=True)
+                    write_json(saved_cache, snapshot)
+                    cache = display_path(saved_cache)
+            transitions = snapshot["transitions"]
+            item = {"title": snapshot["title"], "source_session": snapshot["source_session"], "steps": []}
+            if step_offset == 0 and snapshot.get("scientific_acceptance"):
+                verdict = snapshot["scientific_acceptance"]
+                item["scientific_acceptance"] = verdict
+                if len(json.dumps(verdict, ensure_ascii=False)) > 1200:
+                    item["scientific_acceptance"] = {key: verdict[key] for key in ("status", "summary", "scope") if key in verdict}
+                    item["scientific_acceptance_reference"] = {"file": cache, "pointer": "/scientific_acceptance"}
+            results[label] = item
+            if offset_deliveries := snapshot.get("deliveries"):
+                if step_offset == 0:
+                    item["deliveries"] = [{key: value for key, value in delivery.items() if key != "readback_check"}
+                        | {"check_status": (delivery.get("readback_check") or {}).get("status")}
+                        for delivery in offset_deliveries]
+            remaining -= len(json.dumps(item, ensure_ascii=False))
+            offset = step_offset if task_offset == start else 0
+            for index, record in enumerate(transitions[offset:], offset):
+                if view == "index":
+                    record = transition_index(record)
+                size = len(json.dumps(record, indent=2))
+                if view == "evidence" and size > TRANSITION_PAGE_CHARS:
+                    # One large record remains reachable through the existing
+                    # targeted reader, with its native evidence IDs intact.
+                    record = {**transition_index(record), "details": "read_review_step"}
+                    size = len(json.dumps(record, indent=2))
+                if size > remaining and not any(row.get("steps") for row in results.values()):
+                    record = {key: record[key] for key in ("step", "source_step", "before", "after", "read_requests") if key in record}
+                    record["details"] = "read_review_step"
+                    size = len(json.dumps(record, ensure_ascii=False))
+                if size > remaining and any(row.get("steps") for row in results.values()):
+                    if not item["steps"]:
+                        results.pop(label)
+                    cursor = {**index_receipt, "task_labels": list(archives), "items": results, "next_offset": task_offset, "next_step_offset": index}
+                    if not cache:
+                        # A selected archive can itself be the workspace root.
+                        # In that case keep reads working without writing inside it.
+                        if not (Path.cwd() / inspection).resolve().is_relative_to(root):
+                            output = destination(str(inspection / ("transitions-" + uuid4().hex + ".json")), root)
+                            write_json(output, snapshot)
+                            cache = display_path(output)
+                    if cache:
+                        cursor["evidence_file"] = cache
+                    cursor["next_page"] = {key: cursor[key] for key in ("archive_index", "evidence_file") if key in cursor}
+                    cursor["next_page"].update(start=task_offset, step_offset=index, view=view, limit=limit)
+                    return cursor
+                item["steps"].append(record)
+                remaining -= size
+        except (TypeError, ValueError, OSError) as error:
+            results[label] = {"error": batch_error(error)}
+    next_offset = start + limit if start + limit < len(archives) else None
+    return {**index_receipt, "items": results, "task_labels": list(archives),
+            "next_offset": next_offset,
+            "next_page": {**index_receipt, "start": next_offset, "step_offset": 0, "view": view, "limit": limit}
+                         if next_offset is not None else None}
+
+
+def build_batch(archives: dict | None = None, batch_folder: str = "review-batch", notes_file: str = "",
+                archive_index: str = "", resume_from: str = "") -> dict:
+    """Build reports, optionally reusing completed ZIPs from a prior batch of the same archives."""
+    cwd = Path.cwd().resolve()
+    if notes_file:
+        if archives is not None:
+            raise ValueError("Supply archives or notes_file")
+        archives = read_json(inside(cwd, notes_file))
+        if not isinstance(archives, dict):
+            raise ValueError("Use a JSON object in notes_file")
+    if archive_index:
+        sources = archive_sources(None, archive_index)
+        notes = archives if archives is not None else {}
+        if set(notes) - sources.keys():
+            raise ValueError("Use task labels from the archive index")
+        for item in notes.values():
+            if not isinstance(item, dict) or set(item) - {"steps", "summary"}:
+                raise ValueError("Indexed notes accept steps and summary by task label; paths come from the archive index")
+        archives = {label: {**notes.get(label, {}), "folder": folder} for label, folder in sources.items()}
+    if not isinstance(archives, dict) or not archives:
+        raise ValueError("Supply at least one exported archive in the archives object")
+    sources = {label: str(Path(item['folder']).resolve()) for label, item in archives.items()
+               if isinstance(item, dict) and isinstance(item.get('folder'), str)}
+    if not sources:
+        raise ValueError("Supply exported archive paths in archives")
+    roots = [Path(folder) for folder in sources.values()]
+    candidate = (cwd / batch_folder).resolve()
+    if any(candidate.is_relative_to(root) or root.is_relative_to(candidate) for root in roots):
+        raise ValueError("Write outputs outside every source archive")
+    previous = {}
+    prior = None
+    if resume_from:
+        prior = inside(cwd, resume_from)
+        if candidate.is_relative_to(prior) or prior.is_relative_to(candidate):
+            raise ValueError("Write the resumed batch to a fresh directory beside the previous batch")
+        previous_sources = read_json(inside(prior, '.batch-archives.json'))
+        if not isinstance(previous_sources, dict) or list(previous_sources.items()) != list(sources.items()):
+            raise ValueError("Resume a batch of the same exported archives and task labels")
+        previous = read_json(inside(prior, 'reports.json'))
+        if not isinstance(previous, dict):
+            raise ValueError("Use the batch directory returned by build_batch")
+    output = resolve_output_path(batch_folder)
+    output.mkdir()
+    results = {}
+    for number, (label, item) in enumerate(archives.items(), 1):
+        try:
+            if (not isinstance(item, dict) or label not in sources
+                    or set(item) - {'folder', 'steps', 'summary'}):
+                raise ValueError("Each entry needs folder and accepts steps and summary")
+            saved = previous.get(label, {})
+            if isinstance(saved, dict) and saved.get('bundle'):
+                saved_zip = inside(prior, saved['bundle'])
+                if (not saved_zip.is_file() or saved_zip.name != 'review.zip'
+                        or saved_zip.parent.parent != prior):
+                    raise ValueError("The completed report ZIP in the previous batch is missing or invalid")
+                reused_zip = output / saved_zip.parent.name / 'review.zip'
+                reused_zip.parent.mkdir()
+                shutil.copy2(saved_zip, reused_zip)
+                results[label] = {**saved, 'folder': reused_zip.parent.name,
+                                  'bundle': f'{reused_zip.parent.name}/review.zip', 'reused': True}
+                continue
+            root = Path(sources[label])
+            title = source_session(root).get("title") or label
+            safe_title = re.sub(r'[^\w.-]+', '-', title).strip('.-_')[:64] or 'report'
+            name = f'{number:02d}-{safe_title}'
+            receipt = build_review(item['folder'], output_folder=display_path(output / name),
+                steps=item.get('steps'), summary=item.get('summary', ''), require_story=True)
+            results[label] = {"title": title, "source_session": receipt["source_session"],
+                "runs": receipt["runs"], "explanation_status": receipt["explanation_status"], "folder": name,
+                "bundle": name + "/review.zip", 'previews': receipt['previews'], 'preview_status': receipt['preview_status'],
+                'warning_count': len(receipt['warnings']),
+                **({'records_only_reason': receipt['records_only_reason']} if 'records_only_reason' in receipt else {})}
+        except (TypeError, ValueError, OSError) as error:
+            results[label] = {"error": batch_error(error)}
+    write_json(output / ".batch-archives.json", sources)
+    write_json(output / "reports.json", results)
+    bundle_path = None
+    if any("bundle" in item for item in results.values()):
+        bundle_path = output / "reports.zip"
+        with ZipFile(bundle_path, "w") as bundle:
+            bundle.write(output / "reports.json", "reports.json")
+            for item in results.values():
+                if item.get("bundle"):
+                    bundle.write(output / item["bundle"], item["folder"] + ".zip")
+    receipt = {"reports": results, "bundle": display_path(bundle_path) if bundle_path else None,
+               "batch_folder": display_path(output)}
+    failed = [label for label, result in results.items() if "error" in result]
+    if failed:
+        receipt["failed_labels"] = failed
+        receipt["retry_arguments"] = {"resume_from": receipt["batch_folder"]}
+        if archive_index:
+            receipt["retry_arguments"]["archive_index"] = archive_index
+        receipt["next"] = "Add corrected notes for the failed labels and a fresh batch_folder. The existing ZIP contains any completed reports."
+    else:
+        receipt["next"] = "Publish the batch ZIP once and attach its ready version_id and manifest path."
+    return receipt
 
 
 if __name__ == "__main__":
@@ -717,6 +1216,6 @@ if __name__ == "__main__":
     tools = {name: cli_function(function) for name, function in {
         "inspect_archive": inspect_archive, "prepare_review": prepare_review,
         "update_review_notes": update_review_notes, "read_review_step": read_review_step,
-        "build_review": build_review}.items()}
+        "build_review": build_review, "inspect_batch": inspect_batch, "build_batch": build_batch}.items()}
     parser = build_cli_parser(prog="log_review.py", description_lines=["Review native OAW exports; render only saved structures."], tool_functions=tools)
     raise SystemExit(run_cli(argv=None, parser=parser, tool_functions=tools))

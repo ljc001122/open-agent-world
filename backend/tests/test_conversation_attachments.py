@@ -11,6 +11,7 @@ from backend.errors import PermissionDeniedError
 from backend.runs import InvocationCaller, InvocationContext, RunStore
 from backend.runs.manager import _current_invocation
 from backend.tests.test_conversations import _create, _connect
+from backend.tests.conftest import create_node
 from backend.tests.test_skill_runtime import runtime_client, setup_skill
 
 
@@ -144,16 +145,29 @@ def test_attachment_and_admission_survive_restart(data_root):
         assert client.get(base + '/attachments/' + attachment['version_id'], params={'path': attachment['path']}).content == b'persistent bytes'
 
 
-def test_agent_attachment_tools_publish_read_materialize_and_revocation(runtime_client):
+@pytest.mark.parametrize('report_agent', [False, True])
+def test_agent_attachment_tools_publish_read_materialize_and_revocation(runtime_client, report_agent):
+    from io import BytesIO
+    from zipfile import ZipFile
+
     client, backend, _ = runtime_client
     agent, sandbox, _, _, _ = setup_skill(client)
+    name, content, media_type = 'result.png', b'image result', 'image/png'
+    if report_agent:
+        agent = create_node(client, 'atomsculptor.log-review-agent')
+        edge = client.post('/api/edges', json={'source': agent['id'], 'target': sandbox['id'], 'relationship': 'execute'})
+        assert edge.status_code == 201, edge.text
+        archive = BytesIO()
+        with ZipFile(archive, 'w') as bundle:
+            bundle.writestr('reports.json', '{}')
+        name, content, media_type = 'reports.zip', archive.getvalue(), 'application/zip'
     node, session, base = room(client)
     edge = _connect(client, agent['id'], node['id'])
     file = upload(client, base)
     services = client.app.state.services
     provider = WorldAgentCapabilityProvider(services)
     workspace = client.portal.call(backend.get, sandbox['id']).workspace
-    (workspace / 'result.png').write_bytes(b'image result')
+    (workspace / name).write_bytes(content)
 
     RunStore(services.database).create(agent_id=agent["id"], run_id="attachment-test",
         runtime_provider_id="core.mock", caller_kind="conversation", context_id=session["id"])
@@ -176,11 +190,14 @@ def test_agent_attachment_tools_publish_read_materialize_and_revocation(runtime_
         'sandbox': sandbox['id'], 'destination': 'received'})
     assert (workspace / 'received/report.txt').read_bytes() == b'hello'
     published = client.portal.call(invoke, 'publish_artifact', {**args, 'sandbox': sandbox['id'],
-        'paths': ['result.png'], 'name': 'Result', 'finalized': True, 'request_key': 'result'})
+        'paths': [name], 'name': 'Result', 'finalized': True, 'request_key': 'result'})
+    assert published['state'] == 'ready'
     sent = client.portal.call(invoke, 'send_conversation_message', {'conversation': node['id'],
-        'attachments': [{'version_id': published['version_id'], 'path': 'result.png'}]})
-    assert sent['sender_kind'] == 'agent' and sent['attachments'][0]['media_type'] == 'image/png'
+        'attachments': [{'version_id': published['version_id'], 'path': published['manifest'][0]['path']}]})
+    assert sent['sender_kind'] == 'agent' and sent['attachments'][0]['media_type'] == media_type
     assert client.get(base + '/timeline').json()['items'][-1]['attachments'] == sent['attachments']
+    response = client.get(base + '/attachments/' + published['version_id'], params={'path': name})
+    assert response.status_code == 200 and response.content == content
     other = client.portal.call(services.create_conversation_session, node['id'],
         ConversationSessionCreate(title='Private', participant_ids=[agent['id']]))
     with pytest.raises(PermissionDeniedError):

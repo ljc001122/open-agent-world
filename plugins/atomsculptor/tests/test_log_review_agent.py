@@ -134,7 +134,7 @@ def test_real_packaged_cli_builds_flow_files_previews_and_portable_evidence(pack
     assert inspected["statistics"]["input_usage_unknown_attempts"] == 1
     assert set(inspected["candidate_structure_paths"]) == {"candidate.extxyz", "document.json"}
     assert [row["short_id"] for row in inspected["operation_index"]] == ["A1:T001", "A1:T002"]
-    inspection = json.loads((workspace / "review-input.json").read_text())
+    inspection = json.loads((workspace / inspected["inspection_file"]).read_text())
     assert inspection["operations"][0]["requested"]["source_characters"] > 0
     env = dict(os.environ)
     env.pop("MPLBACKEND", None)  # The shipped command must select headless rendering itself.
@@ -388,7 +388,8 @@ def test_default_cli_builds_structure_action_sequence_and_article_data_without_a
     inspected = module.inspect_archive(str(source))
     assert [step['step'] for step in inspected['modification_index']] == ['A1:T001', 'A1:T003']
     assert inspected['modification_index'][0]['model_steps'] == ['A1:M002']
-    annotations = {'A1:T001': {'purpose': '选择小规模候选并保存，随后检查结果。', 'basis': 'stated', 'evidence': ['A1:M002']}}
+    annotations = {'A1:T001': {'purpose': '选择小规模候选并保存，随后检查结果。', 'finding': '保存两个小规模候选。',
+        'basis': 'stated', 'evidence': ['A1:M002', 'A1:T001']}}
     result = subprocess.run([sys.executable, str(scripts / 'log_review.py'), 'build_review',
         '--folder', str(source), '--output-folder', 'article', '--steps', json.dumps(annotations)],
         cwd=workspace, text=True, capture_output=True, timeout=60)
@@ -401,6 +402,10 @@ def test_default_cli_builds_structure_action_sequence_and_article_data_without_a
     assert [entry['kind'] for entry in story] == ['structure', 'action', 'structure', 'action']
     assert story[1]['reasoning_summary'] == annotations['A1:T001']['purpose']
     assert story[1]['summary_evidence'][0]['id'] == 'm2'
+    assert story[1]['operation_summary'] == annotations['A1:T001']['finding']
+    assert inspected['modification_index'][0]['decisions'] == [
+        {'step': 'A1:M002', 'decision_excerpt': 'Choose a small saved candidate and verify it.', 'source': 'model_response'}]
+    assert inspected['modification_index'][0]['script']['calls'] == ['AssertionError']
     assert len(story[2]['structures']) == 2  # Candidates share one frame; validation creates no new geometry.
     assert report['operations'][1]['name'] == 'read_modelling_source'
     with (workspace / receipt['data_csv']).open(encoding='utf-8-sig') as stream:
@@ -412,6 +417,9 @@ def test_default_cli_builds_structure_action_sequence_and_article_data_without_a
     html = (workspace / receipt['report']).read_text()
     assert 'records.html' in html and '<details' not in html
     assert '思考：' in html and '操作：' in html and 'exit 0' not in html
+    assert annotations['A1:T001']['finding'] in html
+    assert [row['operation'] for row in rows if row['step'] == 'A1:T001' and row['kind'] == 'action'] == [
+        annotations['A1:T001']['finding']]
     assert [entry['kind'] for entry in module.compact_story(story)] == ['structure', 'action', 'structure']
     assert '<details id="timeline">' in (workspace / 'article/records.html').read_text()
     assert (workspace / receipt['story']).is_file()
@@ -502,7 +510,7 @@ def test_failed_model_only_run_can_generate_a_report_without_invented_actions(pa
     result = module.build_review(str(source), inspected["manifest_file"])
     assert result["nodes"] == result["operations"] == result["previews"] == 0
     assert result["statistics"]["model_attempts_including_compaction"] == 2
-    assert 'API unavailable' in (workspace / "review-input.json").read_text()
+    assert 'API unavailable' in (workspace / inspected["inspection_file"]).read_text()
     ElementTree.fromstring((workspace / "review-output/flowchart.svg").read_text())
 
 
@@ -563,6 +571,7 @@ def test_same_path_later_producer_cannot_supply_an_earlier_step_image(packaged):
     tools[1] = {'id': 't2', 'name': 'patch_modelling_step', 'state': 'returned',
         'response': {'execution': {'command_id': 'c2', 'exit_code': 0, 'stdout': '', 'stderr': ''},
             'measurements': {'artifacts': [{'path': 'candidate.extxyz'}]}}}
+    tools[1]['response']['execution']['saved_outputs'] = [{'path': 'candidate.extxyz', 'version_id': 'uncollected'}]
     (source / 'tool calls.json').write_text(json.dumps(tools))
     prepared = module.prepare_review(str(source))
     report = json.loads((workspace / 'review-initial/review.json').read_text())
@@ -570,6 +579,49 @@ def test_same_path_later_producer_cannot_supply_an_earlier_step_image(packaged):
     assert 'preview' not in report['nodes'][0]['structures'][0]
     assert report['nodes'][1]['structures'][0]['provenance'] == 'collection_snapshot'
     assert prepared['previews'] == 1
+
+
+def test_snapshot_fallback_stays_in_the_recorded_sandbox_workspace(packaged):
+    module, _, workspace = packaged
+    source = native_fixture(workspace)
+    run = json.loads((source / 'run.json').read_text())
+    run['lifecycle'] = {'sandbox_workspaces': {
+        'sandbox-a': {'directory': 'Group A'}, 'sandbox-b': {'directory': 'Session B'}}}
+    (source / 'run.json').write_text(json.dumps(run))
+    tools = json.loads((source / 'tool calls.json').read_text())
+    tools[0]['arguments']['sandbox'] = 'sandbox-alias'
+    tools[0]['response']['measurements'] = {'artifacts': [
+        {'path': 'candidate.extxyz'}, {'path': 'own.extxyz'}]}
+    tools[1]['arguments'] = {'sandbox': 'sandbox-a', 'structure_path': 'verified.extxyz'}
+    tools.append({'id': 'ambiguous', 'name': 'validate_modelling_artifact', 'state': 'returned',
+                  'arguments': {'sandbox': 'unresolved-alias', 'structure_path': 'candidate.extxyz'}})
+    (source / 'tool calls.json').write_text(json.dumps(tools))
+    (source / 'sandbox logs.json').write_text(json.dumps([
+        {'id': 'c1', 'sandbox_id': 'sandbox-a', 'working_directory': 'Group A/subdir', 'exit_code': 0},
+        {'id': 'orphan', 'sandbox_id': 'sandbox-a', 'working_directory': 'Group A/subdir', 'exit_code': 0,
+         'argv': ['script.py', '--output-name', 'candidate.extxyz']},
+        {'id': 'foreign', 'sandbox_id': 'sandbox-b', 'working_directory': 'Session B', 'exit_code': 0,
+         'argv': ['script.py', '--output-name', 'candidate.extxyz']},
+    ]))
+    a = source / 'sandbox files/sandbox-a/workspace/Group A'
+    b = source / 'sandbox files/sandbox-b/workspace/Session B'
+    structure = (source / 'candidate.extxyz').read_bytes()
+    for path in (a / 'subdir/own.extxyz', a / 'verified.extxyz', b / 'candidate.extxyz'):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(structure)
+
+    inspected = module.inspect_archive(str(source))
+    draft = json.loads((workspace / inspected['manifest_file']).read_text())
+    by_tool = {node['tool_id']: node for node in draft['nodes'] if 'tool_id' in node}
+    missing, own = by_tool['t1']['structures']
+    assert missing['provenance'] == 'missing' and 'path' not in missing
+    assert own['path'] == 'sandbox files/sandbox-a/workspace/Group A/subdir/own.extxyz'
+    assert by_tool['t2']['structures'][0]['path'] == 'sandbox files/sandbox-a/workspace/Group A/verified.extxyz'
+    assert by_tool['ambiguous']['structures'][0]['provenance'] == 'missing'
+    commands = {node['command_id']: node for node in draft['nodes'] if 'command_id' in node}
+    orphan, = commands['orphan']['structures']
+    assert orphan['provenance'] == 'missing' and 'path' not in orphan
+    assert commands['foreign']['structures'][0]['path'] == 'sandbox files/sandbox-b/workspace/Session B/candidate.extxyz'
 
 
 def test_command_result_outliving_recent_history_is_valid_in_nodes_and_explanations(packaged):
@@ -679,3 +731,403 @@ def test_report_uses_each_native_version_in_the_same_view(packaged):
     assert len({image.tobytes() for image in images}) == 3
     with ZipFile(workspace / result["bundle"]) as archive:
         assert archive.read("raw/attempt-01/versions/version-1-0/candidate.extxyz") == (report / items[0]["copied_file"]).read_bytes()
+
+
+
+def test_batch_isolates_bad_archives_and_keeps_data_out_of_structure_frames(packaged):
+    module, _, workspace = packaged
+    first = native_fixture(workspace, 'first')
+    second = native_fixture(workspace, 'second', 'r2')
+    (second / 'task.json').write_text(json.dumps({'attempts': [{'directory': '.'}],
+        'source_session': {'session_id': 's2', 'conversation_id': 'c2', 'title': 'T1.2'}}))
+    (second / 'labels.npz').write_bytes(b'archived labels')
+    tools = json.loads((second / 'tool calls.json').read_text())
+    tools[0]['response']['measurements'] = {'artifacts': [
+        {'path': 'candidate.extxyz'}, {'path': 'labels.npz'}, {'path': 'unavailable.npz'}]}
+    tools[0]['arguments']['question'] = 'Do not use the tool question as a decision summary.'
+    (second / 'tool calls.json').write_text(json.dumps(tools))
+    first_inspection = module.inspect_archive(str(first))
+    second_inspection = module.inspect_archive(str(second))
+    assert first_inspection['inspection_file'] != second_inspection['inspection_file']
+    paths = {'task one': str(first), 'task two': str(second), 'missing': 'bad-input'}
+    assert module.inspect_batch(paths, limit=1)['next_offset'] == 1
+    assert 'error' in module.inspect_batch(paths, start=2)['items']['missing']
+    inputs = {label: {'folder': path} for label, path in paths.items()}
+    inputs['task two']['steps'] = {'A1:T001': {'finding': '保存由 Cu、Au 各一个原子组成的晶胞。',
+        'basis': 'unknown', 'evidence': ['A1:T001']}}
+    receipt = module.build_batch(inputs, 'batch')
+    assert 'error' in receipt['reports']['missing']
+    section = workspace / 'batch/02-T1.2'
+    report = json.loads((section / 'review.json').read_text())
+    assert report['title'].startswith('T1.2 · ') and report['source_session']['session_id'] == 's2'
+    assert report['nodes'][0]['structures'][0]['workspace_path'] == 'candidate.extxyz'
+    assert {item['workspace_path'] for item in report['nodes'][0]['attachments']} == {
+        'labels.npz', 'unavailable.npz'}
+    assert any(w['kind'] == 'missing_data_attachment' for w in report['warnings'])
+    assert report['story'][0]['reasoning_summary'] == ''
+    with ZipFile(workspace / receipt['bundle']) as bundle:
+        assert bundle.testzip() is None
+        assert set(bundle.namelist()) == {'reports.json', '01-task-one.zip', '02-T1.2.zip'}
+
+
+
+def test_story_keeps_saved_versions_but_omits_repeated_identical_frame(packaged):
+    module, _, _ = packaged
+
+    def node(n, digest):
+        return {'id': f'n{n}', 'title': f'Command {n}', 'run_id': 'r1',
+            'command_id': f'c{n}', 'native_status': 'exit 0', 'structures': [
+                {'path': f'v{n}/atoms.extxyz', 'content_digest': digest, 'provenance': 'historical',
+                 'version_id': str(n), 'relation': 'output'}]}
+
+    story = module.structure_story([node(1, 'a'), node(2, 'a'), node(3, 'b'), node(4, 'a')], [])
+    assert [frame['structures'][0]['version_id'] for frame in story if frame['kind'] == 'structure'] == [
+        '1', '3', '4']
+    assert next(action for action in story if action['id'] == 'n2')['structures'][0]['version_id'] == '2'
+
+
+
+def test_report_transitions_link_executed_code_checks_and_geometry_not_delivery_conversion(packaged, monkeypatch):
+    module, _, workspace = packaged
+    source = native_fixture(workspace)
+    initial = '2\nLattice="4 0 0 0 4 0 0 0 4" Properties=species:S:1:pos:R:3 pbc="T T T"\nCu 0 0 0\nAu 2 2 2\n'
+    (source / 'initial.extxyz').write_text(initial)
+    (source / 'changed.extxyz').write_text(initial.replace('Au 2 2 2', 'Au 2 2 3'))
+    (source / 'converted.json').write_text(json.dumps({'atoms': [
+        {'symbol': 'Cu', 'x': 0, 'y': 0, 'z': 0}, {'symbol': 'Au', 'x': 2, 'y': 2, 'z': 3}],
+        'cell': [[4, 0, 0], [0, 4, 0], [0, 0, 4]], 'pbc': [True] * 3}))
+    items = [
+        {'id': 'proposal', 'name': 'run_modelling_step', 'role': 'builder', 'run_attempt': 0,
+         'arguments': {'script_path': 'build.py', 'source': 'assemble_cell(); store_structure()'},
+         'response': {'error': {'command_dispatched': False, 'recovery': {'subtask_id': 'build-1'}}}},
+        {'id': 'resume', 'name': 'resume_modelling_step', 'role': 'builder', 'run_attempt': 0,
+         'arguments': {'script_path': 'build.py', 'subtask_id': 'build-1'},
+         'response': {'step': {'source_version': 1, 'script_path': 'build.py', 'sandbox': 'sandbox'},
+                      'target_correction': {'code_reused': True, 'subtask_id': 'build-1'},
+                      'execution': {'command_id': 'c1', 'exit_code': 0},
+                      'measurements': {'artifacts': [{'path': 'initial.extxyz'}]}}},
+        {'id': 'validate', 'name': 'validate_modelling_artifact', 'arguments': {'structure_path': 'initial.extxyz'},
+         'response': {'ok': False, 'report': {'violations': ['Au height is below the requested target']}}},
+        {'id': 'patch', 'name': 'patch_modelling_step', 'role': 'builder', 'run_attempt': 0, 'call_id': 'patch-call',
+         'arguments': {'edits': [{'old': 'height = 2', 'new': 'height = 3'}]},
+         'response': {'step': {'source_version': 2, 'script_path': 'build.py', 'sandbox': 'sandbox'},
+                      'execution': {'command_id': 'c2', 'exit_code': 0},
+                      'measurements': {'artifacts': [{'path': 'changed.extxyz'}]}}},
+        {'id': 'converted', 'name': 'run_delivery_step', 'arguments': {'structure_path': 'changed.extxyz'},
+         'response': {'ok': True, 'document_file': 'converted.json',
+                      'confirmation': {'revision_match': True}, 'revision': 3}},
+        {'id': 'copy', 'name': 'execute_command', 'arguments': {},
+         'response': {'execution': {'command_id': 'c3', 'exit_code': 0},
+                      'measurements': {'artifacts': [{'path': 'converted.json'}]}}},
+    ]
+    for i, item in enumerate(items, 1):
+        item.update(state='returned', started_at=f'2026-11-16T03:00:{i:02d}+00:00')
+    (source / 'tool calls.json').write_text(json.dumps(items))
+    (source / 'model requests.json').write_text(json.dumps([{'id': 'm1', 'state': 'returned',
+        'role': 'builder', 'run_attempt': 0, 'response': [{'content': {'parts': [
+        {'text': 'The initial gold site is too low; raise its coordinate.', 'thought': True},
+        {'function_call': {'id': 'patch-call'}}]}}]}]))
+    inspection = module.inspect_batch({'task': str(source)})['items']['task']
+    assert [entry['step'] for entry in inspection['steps']] == ['A1:T002', 'A1:T004']
+    assert inspection['steps'][0]['observed_source_calls']
+    assert inspection['steps'][1]['decision']['step'] == 'A1:M001'
+    assert inspection['steps'][1]['measured_evidence'][0]['step'] == 'A1:T003'
+    with pytest.raises(module.ReviewValidationError) as missing:
+        module.read_review_step(str(source), 'A1:T004', pointer='/missing')
+    retry = missing.value.issues[0]['retry_arguments']
+    assert json.loads(module.read_review_step(**retry)['text'])['name'] == 'patch_modelling_step'
+    initial_step = json.loads(module.read_review_step(str(source), 'A1:T002', view='transition')['text'])
+    assert initial_step['source_step'] == 'A1:T001' and 'assemble_cell' in initial_step['script']['calls']
+    patch = json.loads(module.read_review_step(str(source), 'A1:T004', view='transition')['text'])
+    assert patch['structure_difference']['row_differences_by_saved_index'] == [
+        {'index': 1, 'element': 'Au', 'translation_A': [0., 0., 1.]}]
+    assert patch['preceding_checks'][-1]['observations'] == ['Au height is below the requested target']
+    assert patch['subsequent_checks'][-1]['read_back'] == {'revision_match': True}
+    batch = module.inspect_batch({'task': str(source)}, view='evidence')
+    assert batch['next_offset'] is None
+    assert batch['items']['task']['steps'] == [initial_step, patch]
+    with monkeypatch.context() as narrow:
+        metadata = {key: value for key, value in batch['items']['task'].items() if key != 'steps'}
+        narrow.setattr(module, 'TRANSITION_PAGE_CHARS', max(
+            len(json.dumps(item, indent=2)) for item in (initial_step, patch)) + len(json.dumps(metadata)))
+        page = module.inspect_batch({'task': str(source)}, view='evidence')
+        assert page['items']['task']['steps'] == [initial_step]
+        assert page['next_offset'] == 0 and page['next_step_offset'] == 1
+        def unexpected_reload(_folder):
+            pytest.fail("A continuation page should reuse the computed evidence")
+        narrow.setattr(module, 'load_archive', unexpected_reload)
+        page = module.inspect_batch({'task': str(source)}, view='evidence',
+            start=page['next_offset'], step_offset=page['next_step_offset'], evidence_file=page['evidence_file'])
+        assert page['items']['task']['steps'] == [patch] and page['next_offset'] is None
+    notes = {'A1:T002': {'finding': '构建含 Cu 和 Au 的晶胞，初始 Au 放在 z = 2 Å。', 'basis': 'unknown',
+                         'evidence': ['A1:T001', 'A1:T002']},
+             'A1:T004': {'finding': '退出码为 0。将 Au 沿 z 上移 1 Å。导入后回读确认了版本。',
+                         'basis': 'unknown', 'evidence': ['A1:T004', 'A1:T005']}}
+    unsupported = {**notes, 'A1:T004': {**notes['A1:T004'], 'basis': 'stated', 'purpose': 'Unsupported reason'}}
+    rejected = module.build_batch({'task': {'folder': str(source), 'steps': unsupported}}, 'rejected')
+    assert rejected['bundle'] is None
+    assert '/steps/A1:T004/purpose' in [issue['path'] for issue in rejected['reports']['task']['error']['issues']]
+    (workspace / 'notes.json').write_text(json.dumps({'task': {'folder': str(source), 'steps': notes}}))
+    result = module.build_batch(batch_folder='final', notes_file='notes.json')
+    folder = workspace / 'final/01-task'
+    assert result['reports']['task']['explanation_status'] == 'complete'
+    for name in ('index.html', 'flowchart.svg', '结构演变.md', 'trajectory.csv'):
+        assert '将 Au 沿 z 上移 1 Å。' in (folder / name).read_text()
+    payload = json.loads((folder / 'review.json').read_text())
+    assert len(payload['nodes']) == 5  # validation and delivery remain in the appendix
+    assert any(item.get('workspace_path') == 'converted.json' for n in payload['nodes'] for item in n['structures'])
+
+
+def test_report_keeps_durable_version_after_command_history_is_gone(packaged):
+    module, _, workspace = packaged
+    source = native_fixture(workspace)
+    (source / "tool calls.json").write_text("[]")
+    (source / "sandbox logs.json").write_text("[]")
+    version = source / "versions" / "retained-version" / "old.extxyz"
+    version.parent.mkdir(parents=True)
+    version.write_text("2\nProperties=species:S:1:pos:R:3\nCu 0 0 0\nCu 2.5 0 0\n")
+    (source / "run outputs.json").write_text(json.dumps([{
+        "run_id": "r1", "command_id": "old-command", "sandbox_id": "sandbox",
+        "version_id": "retained-version", "workspace_path": "old.extxyz",
+        "path": "versions/retained-version/old.extxyz", "provenance": "historical"}]))
+    result = module.build_review(str(source), output_folder="retained-report")
+    report = workspace / "retained-report"
+    nodes = json.loads((report / "review.json").read_text())["nodes"]
+    assert len(nodes) == 1 and nodes[0]["command_id"] == "old-command"
+    assert "unknown" in nodes[0]["outcome"]
+    structures = nodes[0]["structures"]
+    assert structures[0]["version_id"] == "retained-version"
+    assert structures[0]["provenance"] == "historical" and result["previews"] == 1
+
+
+@pytest.mark.parametrize("producer_command", ["c1", "unrelated-command"])
+def test_report_links_only_explicit_host_input_producers(packaged, producer_command):
+    module, _, workspace = packaged
+    source = native_fixture(workspace)
+    tools = json.loads((source / "tool calls.json").read_text())
+    tools[0]["response"]["measurements"] = {"artifacts": [{"path": "candidate.extxyz"}]}
+    tools.append({"id": "consume", "name": "run_modelling_step", "state": "returned",
+        "arguments": {"script_path": "relax.py"}, "response": {
+            "execution": {"command_id": "c2", "exit_code": 0},
+            "step": {"input_artifacts": [{"sandbox": "sandbox", "path": "candidate.extxyz",
+                                          "command_id": producer_command}]}}})
+    (source / "tool calls.json").write_text(json.dumps(tools))
+    inspected = module.inspect_archive(str(source))
+    draft = json.loads((workspace / inspected["manifest_file"]).read_text())
+    consumer = next(node for node in draft["nodes"] if node.get("tool_id") == "consume")
+    if producer_command == "c1":
+        assert consumer["parents"] == ["A1-T001"]
+        assert consumer["input_receipts"][0]["producer_command_id"] == "c1"
+        assert "exact consumed version is not recorded" in consumer["input_receipts"][0]["basis"]
+    else:
+        assert consumer["parents"] == [] and "input_receipts" not in consumer
+
+
+def test_measurement_parse_error_is_not_a_passed_scientific_observation(packaged):
+    import operation_details
+    result = operation_details.check_evidence({'name': 'patch_modelling_step', 'response': {
+        'ok': True, 'execution': {'exit_code': 0}, 'measurement_issues': [
+            {'field': 'layout.subsets', 'message': 'Input should be a valid dictionary'}]}})
+    assert result['execution_exit_code'] == 0 and result['measurement_status'] == 'invalid'
+    assert 'ok' not in result and 'observations' not in result
+    assert result['measurement_issues'][0]['field'] == 'layout.subsets'
+
+
+def test_transition_read_of_model_record_returns_exact_native_read_repair(packaged):
+    module, _, workspace = packaged
+    source = native_fixture(workspace)
+    from review_plan import ReviewValidationError
+    with pytest.raises(ReviewValidationError) as caught:
+        module.read_review_step(str(source), 'A1:M002', view='transition')
+    issue = caught.value.issues[0]
+    retry = issue['retry_arguments']
+    assert retry['step'] == 'A1:M002' and retry['view'] == 'native'
+    assert json.loads(module.read_review_step(**retry)['text'])['id'] == 'm2'
+
+
+def test_report_uses_action_reason_and_keeps_decision_tail(packaged):
+    module, _, workspace = packaged
+    import operation_details
+    attempt = {'run': {'run_id': 'r'}, 'thinking_file': workspace/'absent.json',
+        'models': [{'id':'m', 'state':'returned', 'role':'builder', 'run_attempt':0,
+            'response':[{'content': {'parts': [
+                {'thought':True, 'text':'Correct the wrapper first. ' * 100 + 'The reflection multiplicities were wrong; refit oxygen coordinates.'},
+                {'function_call':{'id':'call'}}]}}]}],
+        'tools':[{'id':'t', 'call_id':'call', 'role':'builder', 'run_attempt':0,
+            'name':'rewrite_modelling_step', 'arguments':{'source':'refit_coordinates()',
+                'rewrite_reason':'Correct the reflection multiplicities and refit oxygen coordinates'},
+            'response':{'step':{'script_path':'fit.py','source_version':2,'exit_code':0}}}]}
+    ev, = operation_details.modification_evidence([attempt], [{'step':'A1:T001', 'run_id':'r','tool_id':'t'}])
+    assert ev['action_context']['rewrite_reason'].startswith('Correct the reflection')
+    assert 'refit oxygen coordinates' in ev['decisions'][0]['decision_excerpt']
+    entry = module.transition_index({**ev, 'before':[], 'after':[], 'structure_difference':{}})
+    assert entry['read_requests']['decisions'] == [{'step':'A1:M001', 'view':'native'}]
+
+
+def test_current_snapshot_stays_out_of_historical_chain_and_row_changes_are_not_motion(packaged):
+    module, _, _ = packaged
+    from ase import Atoms
+    a = Atoms('CuCu', positions=[[0,0,0],[2,0,0]])
+    b = Atoms('CuCu', positions=[[2,0,0],[0,0,0]])
+    delta = module.structure_difference([{'path':'a'}], [{'path':'b'}], {'a':a,'b':b})
+    assert delta['changed_row_count'] == 2 and 'moved_atom_count' not in delta
+    assert 'stable atom identity is not recorded' in delta['correspondence']
+    nodes = [
+        {'id':'n1','step':'A1:T001','run_id':'r','kind':'execution','native_status':'returned','title':'Build',
+         'structures':[{'path':'a','provenance':'historical','relation':'output'}]},
+        {'id':'n2','step':'A1:T002','run_id':'r','kind':'execution','native_status':'returned','title':'Change',
+         'structures':[{'path':'current','provenance':'collection_snapshot','relation':'input'},
+                       {'path':'b','provenance':'historical','relation':'output'}]}]
+    story = module.structure_story(nodes, [], {'a':a,'b':b,'current':b}, available_only=True)
+    paths = [item['path'] for row in story for item in row['structures']]
+    assert 'current' not in paths and {'a','b'} <= set(paths)
+    assert nodes[1]['structures'][0]['path'] == 'current'  # Original records retain the snapshot.
+
+
+
+def test_explicit_action_reason_supports_its_own_citation_without_an_extra_model_read(packaged):
+    module, _, workspace = packaged
+    source = native_fixture(workspace)
+    attempts = module.load_archive(str(source))[1]
+    rows = [{'short_id':'A1:T001', 'annotation': {'purpose':'Refit the oxygen coordinate after fixing multiplicities',
+        'finding':'Corrected multiplicities and refitted the coordinates', 'basis':'stated',
+        'evidence':[{'run_id':'r1','kind':'tool','id':'t1'}]}}]
+    transition = {'step':'A1:T001', 'decisions':[], 'preceding_checks':[],
+        'action_context':{'rewrite_reason':'Reflection multiplicities were double-counted'}}
+    module.validate_transition_notes(attempts, [transition], rows, [])
+    transition['action_context'] = {}
+    from review_plan import ReviewValidationError
+    with pytest.raises(ReviewValidationError):
+        module.validate_transition_notes(attempts, [transition], rows, [])
+
+
+
+def test_interrupted_validator_is_uncompleted_not_a_geometry_failure(packaged):
+    import operation_details
+    result = operation_details.check_evidence({'name':'validate_modelling_artifact', 'response':{
+        'ok':False, 'report':{}, 'artifact_bound':False, 'validation':{'exit_code':247}}})
+    assert result['execution_exit_code'] == 247 and result['validation_status'] == 'not_completed'
+    assert not result['artifact_bound'] and 'observations' not in result
+
+
+
+def test_geometry_free_check_reference_routes_to_the_native_reader(packaged):
+    module, _, workspace = packaged
+    archive = native_fixture(workspace)
+    _, attempts = module.load_archive(str(archive))
+    transition = {'step': 'A1:T001', 'decisions': [], 'preceding_checks': [
+        {'step': 'A1:T002', 'observations': {'validated': True}}]}
+    rows = [{'short_id': 'A1:T001', 'annotation': {'basis': 'inferred', 'finding': 'Built a candidate',
+        'evidence': [{'run_id': 'r1', 'kind': 'tool', 'id': 't1'}]}}]
+    with pytest.raises(module.ReviewValidationError) as error:
+        module.validate_transition_notes(attempts, [transition], rows, [])
+    request, = error.value.issues[0]['read_requests']
+    assert request == {'step': 'A1:T002', 'view': 'native'}
+    receipt = module.read_review_step(str(archive), **request)
+    assert json.loads(receipt['text'])['name'] == 'validate_modelling_artifact'
+
+
+def test_nonfinite_frame_does_not_affect_other_saved_previews(packaged):
+    module, _, workspace = packaged
+    archive = native_fixture(workspace)
+    bad = archive / 'candidate.extxyz'
+    bad.write_text(bad.read_text().replace('Cu 0 0 0', 'Cu nan 0 0'))
+    bad_bytes = bad.read_bytes()
+    path, _ = manifest(workspace)
+    receipt = module.build_review(str(archive), manifest_file=str(path), output_folder='finite')
+    report = json.loads((workspace / 'finite/review.json').read_text())
+    invalid = report['nodes'][0]['structures'][0]
+    valid = report['nodes'][1]['structures'][0]
+    assert receipt['preview_status'] == report['preview_status'] == 'partial'
+    assert receipt['previews'] == 1 and 'preview' not in invalid
+    assert any('non-finite' in row.get('message', '') for row in receipt['warnings'])
+    assert (workspace / 'finite' / invalid['copied_file']).read_bytes() == bad_bytes
+    assert (workspace / 'finite' / valid['preview']).is_file()
+
+
+def test_batch_reuses_completed_artifacts_and_resolves_paths_from_index(packaged, monkeypatch):
+    module, _, workspace = packaged
+    first = native_fixture(workspace, 'first')
+    second = native_fixture(workspace, 'second', 'r2')
+    tool_file = second / 'tool calls.json'
+    calls = json.loads(tool_file.read_text())
+    calls[0]['response']['measurements'] = {'artifacts': [{'path': 'candidate.extxyz'}]}
+    tool_file.write_text(json.dumps(calls))
+    page = module.inspect_batch({'first': str(first), 'second': str(second)}, view='evidence', limit=1)
+    index = page['archive_index']
+    assert 'second' in module.inspect_batch(archive_index=index, start=page['next_offset'])['items']
+    partial = module.build_batch(archive_index=index, batch_folder='partial')
+    assert 'bundle' in partial['reports']['first'] and partial['failed_labels'] == ['second']
+    assert partial['retry_arguments'] == {'archive_index': index, 'resume_from': partial['batch_folder']}
+    completed_zip = workspace / 'partial' / partial['reports']['first']['bundle']
+    built = []
+    build_review = module.build_review
+
+    def tracked(folder, **kwargs):
+        built.append(folder)
+        return build_review(folder, **kwargs)
+
+    monkeypatch.setattr(module, 'build_review', tracked)
+    notes = {'second': {'steps': {'A1:T001': {'finding': '保存由 Cu、Au 各一个原子组成的晶胞。',
+                'basis': 'unknown', 'evidence': ['A1:T001']}}}}
+    (workspace / 'correction.json').write_text(json.dumps(notes))
+    final = module.build_batch(**partial['retry_arguments'], notes_file='correction.json', batch_folder='resumed')
+    assert built == [str(second.resolve())]
+    assert final['reports']['first']['reused'] is True
+    assert 'error' not in final['reports']['second']
+    with ZipFile(workspace / final['bundle']) as bundle:
+        assert bundle.testzip() is None
+        entry = final['reports']['first']['folder'] + '.zip'
+        assert bundle.read(entry) == completed_zip.read_bytes()
+    with pytest.raises(ValueError, match='same exported archives'):
+        module.build_batch({'first': {'folder': str(second)}, 'second': {'folder': str(first)}},
+                           resume_from='partial', batch_folder='mismatched')
+
+
+def test_partial_scientific_outcome_survives_report_and_article_exports(packaged):
+    module, _, workspace = packaged
+    source = native_fixture(workspace)
+    verdict = {"status": "partial", "summary": "部分完成 · PBC TTT → FTT"}
+    (source / "run activity.json").write_text(json.dumps([
+        {"run_id": "r1", "detail": {"workflow_event": "modelling_stage", "stage": "deliver",
+                                    "next_stage": "complete", "scientific_acceptance": verdict}}]))
+    assert module.inspect_batch({"task": str(source)})["items"]["task"]["scientific_acceptance"] == verdict
+    plan_file, _ = manifest(workspace)
+    module.build_review(str(source), str(plan_file), "report")
+    folder = workspace / "report"
+    for file in ("trajectory.json", "review.json"):
+        assert json.loads((folder / file).read_text())["scientific_acceptance"] == verdict
+    for file in ("index.html", "结构演变.md", "trajectory.csv"):
+        assert verdict["summary"] in (folder / file).read_text()
+
+
+def test_inspection_reuses_cache_without_explicit_evidence_file(packaged, monkeypatch):
+    module, _, workspace = packaged
+    source = native_fixture(workspace)
+    first = module.inspect_batch({"task": str(source)})
+    def no_parse(*args, **kwargs):
+        raise AssertionError("unchanged exported archive should not be parsed again")
+    monkeypatch.setattr(module, "load_archive", no_parse)
+    again = module.inspect_batch(archive_index=first["archive_index"])
+    assert again["items"] == first["items"]
+    assert again["task_labels"] == ["task"]
+    (source / "prompt.txt").write_text("changed evidence")
+    with pytest.raises(AssertionError, match="parsed again"):
+        module.inspect_batch(archive_index=first["archive_index"])
+
+
+def test_measurement_redeclaration_is_reference_not_new_writer(packaged):
+    module, _, workspace = packaged
+    source = native_fixture(workspace)
+    tools = json.loads((source / "tool calls.json").read_text())
+    tools[0]["response"]["measurements"] = {"artifacts": [{"path": "candidate.extxyz"}]}
+    tools[1] = {"id": "reemit", "name": "run_modelling_step", "state": "returned",
+        "arguments": {"argv": ["--report-only"]}, "response": {
+            "execution": {"command_id": "c2", "exit_code": 0, "saved_outputs": []},
+            "measurements": {"artifacts": [{"path": "candidate.extxyz"}]}}}
+    (source / "tool calls.json").write_text(json.dumps(tools))
+    root, attempts = module.load_archive(str(source))
+    draft = module.compile_notes(root, attempts, module.operations(attempts), {"format": "oaw.review-notes.v1"})
+    assert draft["nodes"][0]["structures"][0]["relation"] == "output"
+    assert draft["nodes"][1]["structures"][0]["relation"] == "unchanged"
+    assert all(node["structures"][0]["provenance"] != "missing" for node in draft["nodes"])

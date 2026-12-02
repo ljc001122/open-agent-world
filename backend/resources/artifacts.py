@@ -335,15 +335,9 @@ class ArtifactStore:
             })
 
     def run_outputs(self, run_id):
+        from open_agent_world.run_evidence import retained_run_outputs
         with self.database.locked() as db:
-            rows = db.execute("""
-                SELECT record_json FROM artifact_versions WHERE state='ready'
-                AND json_extract(record_json, '$.collection_id') IS NULL
-                AND json_extract(record_json, '$.provenance.run_id')=?
-                AND json_type(record_json, '$.provenance.command_id')='text'
-                ORDER BY rowid
-            """, (run_id,)).fetchall()
-        return [json.loads(row[0]) for row in rows]
+            return retained_run_outputs(db, run_id)
 
     async def _upload(self, services, collection_id, filename, chunks, *, authorize,
                       agent_id=None, run_id=None, session_id=None, request_key=None,

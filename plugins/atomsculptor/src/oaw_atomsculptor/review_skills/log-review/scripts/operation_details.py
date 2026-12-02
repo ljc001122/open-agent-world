@@ -1,4 +1,6 @@
 """Readable per-operation facts and explicitly attributed review annotations."""
+import ast
+
 from html import escape
 import json
 
@@ -212,3 +214,189 @@ def operations_markdown(rows):
             lines += ['下一条原生记录（不代表因果）：' + row['next_record']['short_id'] + ' · ' + row['next_record']['name'], '']
         lines += ['完整身份：`' + row['run_id'] + '` / `' + row['tool_id'] + '`。', '']
     return '\n'.join(lines) + '\n'
+
+
+
+def python_evidence(source):
+    """Extract a compact outline of saved source without loading or executing it."""
+    if not isinstance(source, str) or not source.strip():
+        return {}
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError):
+        return {'source_excerpt': source[:550]}
+    definitions = list(dict.fromkeys(node.name for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))))
+    statements = []
+    for node in sorted((node for node in ast.walk(tree) if isinstance(node, ast.Call)),
+                       key=lambda node: (node.lineno, node.col_offset)):
+        name = node.func.id if isinstance(node.func, ast.Name) else getattr(node.func, 'attr', '')
+        if name and name not in statements:
+            statements.append(name)
+    return {'functions': definitions[:10], 'calls': statements[:22],
+        'source_excerpt': source[:300]}
+
+
+def model_decision_index(attempts):
+    calls = {}
+    for ordinal, attempt in enumerate(attempts, 1):
+        thinking_file = attempt['thinking_file']
+        thinking = {}
+        identity_fields = ('role', 'run_attempt', 'model_request', 'model_attempt')
+        if thinking_file.is_file():
+            for row in json.loads(thinking_file.read_text(encoding='utf-8')):
+                identity = tuple(row.get(field) for field in identity_fields)
+                if (all(value is not None for value in identity) and row.get('kind') == 'model_reasoning'
+                        and not row.get('streaming') and not row.get('interrupted') and isinstance(row.get('text'), str)):
+                    thinking.setdefault(identity, []).append(row['text'])
+        for index, model in enumerate(attempt['models'], 1):
+            if model.get('state') != 'returned':
+                continue
+            parts = [part for response in model.get('response') or [] if isinstance(response, dict)
+                for part in (response.get('content') or {}).get('parts', []) if isinstance(part, dict)]
+            thought = ''.join(part['text'] for part in parts
+                if part.get('thought') and isinstance(part.get('text'), str))
+            decision_source = 'model_response'
+            if not thought:
+                identity = tuple(model.get(field) for field in identity_fields)
+                saved = thinking.get(identity, [])
+                if len(saved) == 1:
+                    thought = saved[0]
+                    decision_source = 'saved_model_reasoning'
+            for part in parts:
+                call_id = (part.get('function_call') or {}).get('id')
+                if not call_id:
+                    continue
+                key = (attempt['run']['run_id'], model.get('role'), model.get('run_attempt'), call_id)
+                excerpt = thought if len(thought) <= 800 else thought[:280] + ' … ' + thought[-500:]
+                calls.setdefault(key, []).append({'step': f'A{ordinal}:M{index:03d}',
+                    'decision_excerpt': excerpt, 'source': decision_source})
+    return calls
+
+
+def arguments(tool):
+    return tool.get('effective_arguments') or tool.get('arguments') or {}
+
+
+def result(tool):
+    value = tool.get('response')
+    if not isinstance(value, dict):
+        return {}
+    body = value.get('result')
+    return body if isinstance(body, dict) else value
+
+
+def check_evidence(tool):
+    body = result(tool)
+    checks = []
+    for key in ('constraint_failures',):
+        for item in body.get(key) or []:
+            if isinstance(item, dict):
+                checks.append(short(item.get('reason') or item.get('message') or item.get('name'), 210))
+    if tool.get('name') == 'validate_modelling_artifact':
+        report = body.get('report') or {}
+        checks.extend(short(value, 210) for value in report.get('violations') or [])
+    execution = body.get('execution') or body.get('validation') or {}
+    execution = execution if isinstance(execution, dict) else {}
+    exit_code = execution.get('exit_code', body.get('exit_code'))
+    evidence = {}
+    if type(exit_code) is int:
+        evidence['execution_exit_code'] = exit_code
+    if tool.get('name') in {'validate_modelling_artifact', 'run_delivery_step'} and isinstance(body.get('ok'), bool):
+        evidence['ok'] = body['ok']
+        evidence['check_source'] = 'independent_validation' if tool['name'] == 'validate_modelling_artifact' else 'native_delivery'
+        if tool['name'] == 'validate_modelling_artifact':
+            report = body.get('report') or {}
+            evidence['validation_status'] = report.get('validation_status', 'not_completed' if not report else 'reported')
+            if 'artifact_bound' in body:
+                evidence['artifact_bound'] = body['artifact_bound']
+    if body.get('measurement_issues'):
+        evidence['measurement_status'] = 'invalid'
+        evidence['measurement_issues'] = [
+            {key: item[key] for key in ('field', 'message') if key in item}
+            for item in body['measurement_issues'][:4] if isinstance(item, dict)]
+    elif isinstance(body.get('measurements'), dict):
+        evidence['measurement_status'] = 'parsed'
+    if body.get('constraint_failures'):
+        evidence['reported_check_status'] = 'failed'
+        evidence['check_source'] = 'script_self_report'
+    if checks:
+        evidence['observations'] = checks[:4]
+    if tool.get('name') == 'run_delivery_step' and body.get('ok') is True:
+        confirmation = body.get('confirmation') or {}
+        evidence['read_back'] = {key: confirmation[key] for key in ('revision_match', 'atom_count_match') if key in confirmation}
+        evidence['revision'] = body.get('revision')
+    return evidence
+
+
+def executed_arguments(attempts):
+    """Recover a resumed action only through the host's exact recovery identity."""
+    effective = {}
+    for ordinal, attempt in enumerate(attempts, 1):
+        rejected, versions = {}, {}
+        run = attempt['run']['run_id']
+        for index, tool in enumerate(attempt['tools'], 1):
+            body = result(tool)
+            args = arguments(tool)
+            alias = f'A{ordinal}:T{index:03d}'
+            error = body.get('error')
+            recovery = error.get('recovery', {}) if isinstance(error, dict) else {}
+            key = (tool.get('role'), tool.get('run_attempt'), recovery.get('subtask_id'))
+            if recovery.get('subtask_id') and error.get('command_dispatched') is False:
+                rejected[key] = (alias, args)
+            native = body.get('step')
+            if not isinstance(native, dict):
+                continue
+            origin = alias
+            correction = body.get('target_correction') or {}
+            subtask = args.get('subtask_id')
+            if subtask and correction.get('code_reused') is True and correction.get('subtask_id') == subtask:
+                origin, args = rejected.pop((tool.get('role'), tool.get('run_attempt'), subtask), (origin, args))
+            key = (native.get('sandbox'), native.get('script_path'), native.get('source_version'))
+            if all(value is not None for value in key):
+                if args.get('source') or args.get('edits'):
+                    versions[key] = (origin, args)
+                elif key in versions:
+                    origin, args = versions[key]
+            effective[run, tool['id']] = (origin, args)
+    return effective
+
+
+def modification_evidence(attempts, nodes):
+    models = model_decision_index(attempts)
+    sources = executed_arguments(attempts)
+    tools = {(attempt['run']['run_id'], tool['id']): tool for attempt in attempts for tool in attempt['tools']}
+    indexed = []
+    for node in nodes:
+        run_id = node['run_id']
+        tool = tools.get((run_id, node.get('tool_id')), {})
+        related = models.get((run_id, tool.get('role'), tool.get('run_attempt'), tool.get('call_id')), [])
+        origin, args = sources.get((run_id, node.get('tool_id')), (node['step'], arguments(tool)))
+        evidence = {key: node[key] for key in ('step', 'title', 'outcome', 'structures') if key in node}
+        evidence['model_steps'] = [item['step'] for item in related]
+        evidence['decisions'] = [item for item in related if item['decision_excerpt']]
+        context = {key: short(args[key], 600) for key in ('question', 'rewrite_reason', 'reason', 'expected_output')
+                   if isinstance(args.get(key), str) and args[key].strip()}
+        assessment = args.get('previous_assessment')
+        if isinstance(assessment, dict):
+            context['previous_assessment'] = {key: short(assessment[key], 600)
+                for key in ('measurement', 'next_step', 'hypothesis', 'outcome') if key in assessment}
+        if context:
+            evidence['action_context'] = context
+        if source := args.get('source'):
+            evidence['script'] = python_evidence(source)
+        edits = args.get('edits')
+        if isinstance(edits, list) and edits:
+            evidence['edit_count'] = len(edits)
+            evidence['script_edits'] = [{key: short(edit[key], 170)
+                for key in ('old', 'new', 'old_text', 'new_text') if key in edit}
+                for edit in edits[:3] if isinstance(edit, dict)]
+        if evidence.get('script') or evidence.get('script_edits'):
+            evidence['source_step'] = origin
+        body = result(tool)
+        details = body.get('step')
+        if isinstance(details, dict):
+            evidence['execution'] = {key: details[key] for key in
+                ('script_path', 'source_version', 'action_mode', 'execution_scope', 'exit_code') if key in details}
+        indexed.append(evidence)
+    return indexed

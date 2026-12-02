@@ -332,3 +332,49 @@ def test_export_accepts_legacy_native_runtime_input_without_mutation(tmp_path, v
             assert json.loads(c.execute("SELECT value_json FROM state_values WHERE key='input'").fetchone()[0]) == value
     finally:
         database.close()
+
+
+@pytest.mark.parametrize("file_state", ["present", "missing", "symlink", "corrupt"])
+def test_export_recovers_versions_from_artifacts_without_recent_commands(tmp_path, file_state):
+    from uuid import uuid4
+    import hashlib
+    from backend.resources.artifacts import ArtifactStore
+    database, _, run = fixture_database(tmp_path)
+    try:
+        root = tmp_path / "assets" / "artifacts"
+        store = ArtifactStore(database, root)
+        version = str(uuid4())
+        record = {"version_id": version, "artifact_id": str(uuid4()), "collection_id": None,
+            "name": "old.extxyz", "state": "ready", "size_bytes": 3,
+            "manifest": [{"path": "old.extxyz", "directory": False, "size": 3,
+                          "sha256": hashlib.sha256(b'old').hexdigest()}],
+            "provenance": {"run_id": run.run_id, "agent_id": run.agent_id,
+                "command_id": "old-command", "sandbox_id": "box", "workspace_path": "old.extxyz",
+                "sequence": "1", "started_at": run.created_at.isoformat()}}
+        with database.transaction() as c:
+            c.execute("INSERT INTO artifact_versions VALUES (?,?,?,?,?,?,?)",
+                (version, record['artifact_id'], run.agent_id, version, version, "ready", json.dumps(record)))
+        assert store.run_outputs(run.run_id) == [record]
+        location = root / version / 'old.extxyz'
+        location.parent.mkdir(parents=True)
+        if file_state == 'present': location.write_bytes(b'old')
+        if file_state == 'corrupt': location.write_bytes(b'bad')
+        if file_state == 'symlink':
+            other = tmp_path / 'outside'; other.write_bytes(b'old'); location.symlink_to(other)
+        folder = exporter().export_run(database.path, tmp_path / 'logs', run_id=run.run_id, artifact_root=root)
+        entries = json.loads((folder / 'run outputs.json').read_text())
+        assert len(entries) == 1 and entries[0]['command_id'] == 'old-command'
+        commands = json.loads((folder / 'command evidence.json').read_text())['commands']
+        old = next(command for command in commands if command['id'] == 'old-command')
+        assert old['evidence_source'] == 'artifact_provenance' and 'exit_code' not in old
+        assert old['saved_outputs'] == [{'version_id': version, 'path': 'old.extxyz'}]
+        assert entries[0]['provenance'] == ('historical' if file_state == 'present' else 'missing')
+        if file_state == 'present': assert (folder / entries[0]['path']).read_bytes() == b'old'
+        else: assert not any((folder / 'versions').rglob('*.extxyz'))
+        # Native API export must collect files only through its authorized wrapper.
+        api = exporter().export_run(database.path, tmp_path / 'api', run_id=run.run_id,
+                                    artifact_root=root, include_output_files=False)
+        assert not (api / 'versions').exists()
+        assert json.loads((api / 'run outputs.json').read_text())[0]['provenance'] == 'not_collected'
+    finally:
+        database.close()

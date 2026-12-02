@@ -47,6 +47,17 @@ def root_runs(services, agent_id):
     return [row for row in services._require_run_manager().list_runs(agent_id=agent_id) if row.parent_run_id is None]
 
 
+def source_session(services, run):
+    if run.caller_kind != "conversation" or not run.caller_id or not run.context_id:
+        return None
+    source = {"conversation_id": run.caller_id, "session_id": run.context_id}
+    try:
+        session = services.conversations.get_session(run.caller_id, run.context_id)
+    except NotFoundError:
+        return source
+    return {**source, "title": session.title}
+
+
 def source_sandboxes(services, archive):
     """Use native identities only; aliases and arbitrary host paths do not grant access."""
     found = set()
@@ -75,6 +86,7 @@ def source_sandboxes(services, archive):
 
 
 async def export_run_outputs(services, authorize_export, capability, request, row, folder, warnings):
+    from open_agent_world.run_evidence import run_output_reference
     store = services.resources.artifacts
     items, size = [], 0
     for record in store.run_outputs(row.run_id):
@@ -83,8 +95,7 @@ async def export_run_outputs(services, authorize_export, capability, request, ro
             continue
         version, name = record["version_id"], record["name"]
         relative = f"versions/{version}/{name}"
-        item = {key: source[key] for key in ("run_id", "command_id", "sandbox_id", "workspace_path", "sequence", "started_at")}
-        item.update(version_id=version)
+        item = run_output_reference(record)
         destination = folder / relative
         async with services._node_mutation(read_only=True):
             authorize_export()
@@ -127,7 +138,7 @@ async def invoke(services, capability, action, arguments):
         request = _validate_tool_request(RunList, arguments)
         rows = list(reversed(root_runs(services, capability.target_id)))
         keys = {"run_id", "task_id", "status", "created_at", "started_at", "finished_at", "runtime_provider_id"}
-        return {"agent_id": capability.target_id, "items": [row.model_dump(mode="json", include=keys)
+        return {"agent_id": capability.target_id, "items": [{**row.model_dump(mode="json", include=keys), "source_session": source_session(services, row)}
             for row in rows[request.offset:request.offset + request.limit]], "total": len(rows),
             "next_offset": request.offset + request.limit if request.offset + request.limit < len(rows) else None}
     if action != "export":
@@ -176,9 +187,14 @@ async def invoke(services, capability, action, arguments):
         authorize(services, capability, action)
         services.capabilities.require_sandbox_execute(capability.agent_id, request.sandbox_id)
         destination_workspace = await ensure_directory(services, request.sandbox_id, capability.agent_id)
-    export_name = "oaw-run-review-" + uuid4().hex
+    session = source_session(services, selected)
+    export_id = uuid4().hex
+    export_name = "oaw-run-review-" + export_id
+    title = (session or {}).get("title", "")
+    title_slug = re.sub(r"[^\w.-]+", "-", title).strip(".-_")[:64]
+    report_name = f"{title_slug}-{export_id}" if title_slug else export_name
     archive_relative = "inputs/" + export_name if destination_workspace["directory"] else export_name
-    report_relative = "reports/" + export_name if destination_workspace["directory"] else export_name + "-report"
+    report_relative = "reports/" + report_name if destination_workspace["directory"] else report_name + "-report"
     prefix = path_for(destination_workspace["directory"], archive_relative)
     source_directories, source_shared_inputs = {}, {}
     with TemporaryDirectory(prefix="oaw-run-export-") as temporary:
@@ -194,7 +210,7 @@ async def invoke(services, capability, action, arguments):
                 services.capabilities.require_sandbox_execute(capability.agent_id, request.sandbox_id)
                 folder = await asyncio.to_thread(export_run, services.database.path, scratch / "exports",
                     run_id=row.run_id, label="runs", agent_id=capability.target_id, runtime_provider_id=None,
-                    include_legacy_views=False)
+                    include_legacy_views=False, include_output_files=False)
             relative = f"attempts/{number:02d}-{row.run_id}"
             folder.rename(archive / relative)
             attempts.append({"directory": relative, "run_id": row.run_id})
@@ -304,7 +320,7 @@ async def invoke(services, capability, action, arguments):
         else:
             warnings.append({"kind": "sandbox_files_not_requested"})
         task = {"task_id": selected.task_id, "selected_run_id": selected.run_id, "agent_id": capability.target_id,
-                "attempts": attempts, "grouping": "same Agent and explicit continuation_run_id/native task_id only; no prompt-similarity inference"}
+                "attempts": attempts, "source_session": session, "grouping": "same Agent and explicit continuation_run_id/native task_id only; no prompt-similarity inference"}
         (archive / "task.json").write_text(json.dumps(task, ensure_ascii=False, indent=2) + "\n")
         (archive / "collection.json").write_text(json.dumps({"collected_at": collected_at, "files": files, "warnings": warnings,
             "source_sandboxes": sandboxes, "source_directories": source_directories, "shared_inputs": source_shared_inputs, "snapshot_scope": "Individually stable current files; not an atomic workspace or historical version snapshot."}, ensure_ascii=False, indent=2) + "\n")
@@ -338,10 +354,10 @@ async def invoke(services, capability, action, arguments):
                         break
     authorize(services, capability, action)
     services.capabilities.require_sandbox_execute(capability.agent_id, request.sandbox_id)
-    return {"agent_id": capability.target_id, "selected_run_id": selected.run_id, "run_ids": [r.run_id for r in selected_rows],
+    return {"agent_id": capability.target_id, "source_session": session, "selected_run_id": selected.run_id, "run_ids": [r.run_id for r in selected_rows],
         "sandbox_id": request.sandbox_id, "archive_path": archive_relative, "archive_workspace_path": prefix, "suggested_output_folder": report_relative, "state": "exported", "collected_files": len(files),
         "warning_count": len(warnings), "warnings": warnings[:10], "collection_manifest": archive_relative + "/collection.json",
-        "next": "Use log_review inspect_archive, then build_review once in suggested_output_folder with brief summaries of key structure changes. Deliver structure files/previews and trajectory CSV/JSON. Routine reads need no separate annotation; missing versions remain missing."}
+        "next": "Use log_review inspect_archive/build_review for one export or inspect_batch/build_batch for several. Deliver the resulting ZIP as a Conversation attachment."}
 
 
 def register_run_history(registration):
