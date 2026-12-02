@@ -3,11 +3,11 @@ interface MentionableAgent {
   name: string;
 }
 
-export interface MentionCompletion {
+export interface MentionCompletion<Agent extends MentionableAgent = MentionableAgent> {
   start: number;
   end: number;
   query: string;
-  candidates: MentionableAgent[];
+  candidates: Agent[];
 }
 
 function escapePattern(value: string): string {
@@ -34,11 +34,11 @@ export function resolveConversationTargets(
   return participants.length === 1 ? [participants[0].id] : [];
 }
 
-export function mentionCompletion(
+export function mentionCompletion<Agent extends MentionableAgent>(
   content: string,
   caret: number,
-  participants: MentionableAgent[],
-): MentionCompletion | undefined {
+  participants: Agent[],
+): MentionCompletion<Agent> | undefined {
   const end = Math.max(0, Math.min(caret, content.length));
   const beforeCaret = content.slice(0, end);
   const start = beforeCaret.lastIndexOf("@");

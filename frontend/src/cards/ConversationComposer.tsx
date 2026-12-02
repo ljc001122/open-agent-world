@@ -70,7 +70,9 @@ export function ConversationComposer({ composer, activeSession, selectedAgentNam
         <div className="conversation-mention-menu" id="conversation-mention-menu" role="listbox" aria-label={t("Mention an Agent")}>
           {completion.candidates.map((agent, index) => (
             <button type="button" role="option" aria-selected={index === mentionIndex} className={index === mentionIndex ? "is-selected" : ""} key={agent.id} onMouseDown={(event) => event.preventDefault()} onClick={() => chooseMention(agent)}>
-              <span><Bot size={12} /></span><strong>{agent.name}</strong><small>@{agent.name}</small>
+              <span><Bot size={12} aria-hidden="true" /></span>
+              <strong>{agent.name}</strong>
+              <small data-status={agent.status}>{t(agent.status.replaceAll("_", " "))}</small>
             </button>
           ))}
         </div>

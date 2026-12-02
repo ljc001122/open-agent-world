@@ -116,6 +116,9 @@ export function ConversationWorkspace({ card }: { card: WorldCard }) {
 
   const activeSession = sessions.find((session) => session.id === activeSessionId);
   const connectedAgents = agents.filter((agent) => agent.connected);
+  const availabilityEvent = runtimeEvents.find(event =>
+    (event.type === "agent_started" || event.type === "agent_status_changed")
+    && connectedAgents.some(agent => agent.id === event.agent_id))?.id;
   const selectedGroupAgents = groupAgentIds.filter((id) => connectedAgents.some((agent) => agent.id === id));
   useLayoutEffect(() => {
     if (!creatingGroup || !groupsOpen) return;
@@ -180,7 +183,7 @@ export function ConversationWorkspace({ card }: { card: WorldCard }) {
     void refresh();
     const timer = deployed ? window.setInterval(() => { void refresh(); }, 3000) : undefined;
     return () => { current = false; window.clearInterval(timer); };
-  }, [accessEvent, card.id, refreshEvent, socketLive, contextEvent, deployed, setActiveSessionId]);
+  }, [accessEvent, availabilityEvent, card.id, refreshEvent, socketLive, contextEvent, deployed, setActiveSessionId]);
 
   useEffect(() => {
     setAddingParticipants(false);

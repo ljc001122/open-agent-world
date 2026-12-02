@@ -450,6 +450,31 @@ describe("ConversationWorkspace snapshots", () => {
     await waitFor(() => expect(worldApi.getConversationTimeline).toHaveBeenCalledTimes(initialCalls + 1));
   });
 
+  it("updates the @ picker when an Agent runs in another session", async () => {
+    const atlas = { id: "atlas", name: "Atlas", status: "idle", model: "mock", connected: true };
+    const river = { ...atlas, id: "river", name: "River", status: "waiting" };
+    const summary = { conversation_id: card.id, sessions: [{ ...session, participant_ids: [atlas.id, river.id] }],
+      agents: [atlas, river] };
+    vi.mocked(worldApi.getConversation).mockResolvedValue(summary);
+    render(<ConversationWorkspace card={card} />);
+    await screen.findByText(historicalMessage.content);
+    const input = screen.getByRole("textbox", { name: "Conversation message" });
+    fireEvent.change(input, { target: { value: "@", selectionStart: 1 } });
+    const picker = within(await screen.findByRole("listbox", { name: "Mention an Agent" }));
+    expect(picker.getByRole("option", { name: /Atlas idle/ })).toBeTruthy();
+    expect(picker.getByRole("option", { name: /River waiting/ })).toBeTruthy();
+
+    vi.mocked(worldApi.getConversation).mockResolvedValue({ ...summary, agents: [{ ...atlas, status: "running" }, river] });
+    act(() => useWorldStore.getState().ingestEvent({ id: "atlas-started", type: "agent_started",
+      timestamp: historicalMessage.created_at, conversation_id: "other-conversation",
+      session_id: "other-session", agent_id: atlas.id, payload: { status: "running" } }));
+    await picker.findByRole("option", { name: /Atlas running/ });
+
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect((input as HTMLTextAreaElement).value).toBe("@River ");
+  });
+
   it("sends unmatched @ text to the default participant after a cancelled run", async () => {
     vi.mocked(worldApi.getConversation).mockResolvedValue({
       conversation_id: card.id, sessions: [{ ...session, participant_ids: ["atlas"] }],
