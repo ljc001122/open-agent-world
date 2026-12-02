@@ -11,8 +11,6 @@ from oaw_atomsculptor.execution_steps import argument_error
 from test_execution_steps import setup, prior
 from test_measurement_handoffs import record, execute, artifact
 from test_workflow import PLAN, REQUEST, evidence, activate, tool
-import hashlib
-from oaw_atomsculptor.harness import HarnessStopped
 
 
 @pytest.mark.parametrize("path", ["/outside.py", "../outside.py", "scripts/../outside.py"])

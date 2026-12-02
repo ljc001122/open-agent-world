@@ -11,7 +11,6 @@ from test_execution_actions import prepare, request, declarations
 from test_workflow import tool
 from test_subtask_lifecycle import ACTION
 from test_optimization_paths import delivery_setup
-import json
 
 
 @pytest.mark.asyncio

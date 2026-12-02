@@ -21,7 +21,6 @@ from test_execution_actions import setup, request, prepare
 from test_execution_steps import prior
 from test_typed_execution import native_sdk_fixture
 from test_workflow import activate, tool
-import asyncio
 
 
 @pytest.mark.asyncio

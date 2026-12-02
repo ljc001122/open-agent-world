@@ -7,7 +7,6 @@ import sys
 import pytest
 from oaw_atomsculptor import modelling_io as io
 from oaw_atomsculptor.measurements import parse_measurements
-import hashlib
 
 
 def test_manifest_optional_and_path_indexed_reads_current_bytes(tmp_path, monkeypatch):

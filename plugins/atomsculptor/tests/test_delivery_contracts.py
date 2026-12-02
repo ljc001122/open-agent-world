@@ -16,7 +16,6 @@ from test_optimization_paths import delivery_setup
 from test_workflow import activate, execute, tool
 
 from skill_materialization import skill_scripts
-from pathlib import Path
 SCRIPTS = skill_scripts("structure_inspect")
 
 

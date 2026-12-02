@@ -15,7 +15,6 @@ from test_execution_steps import prior, setup
 from backend.agents.models import ScopedToolDefinition
 from oaw_atomsculptor.execution_steps import typed_step_functions
 from types import SimpleNamespace
-import hashlib
 
 
 METRIC = {"name": "residual", "value": 10, "direction": "minimize", "unit": "items"}

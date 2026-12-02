@@ -18,7 +18,6 @@ from test_execution_actions import request, declarations, prepare as prepare
 from test_execution_steps import setup, prior
 from test_workflow import evidence, tool, PLAN
 from test_optimization_paths import delivery_setup
-from oaw_atomsculptor.workflow import PLAN_RESULT_SCHEMA
 
 
 @pytest.mark.asyncio

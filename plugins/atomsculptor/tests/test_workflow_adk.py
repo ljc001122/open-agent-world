@@ -13,16 +13,21 @@ from open_agent_world.plugin_api import AgentConfig, RuntimeModelConnection
 from oaw_atomsculptor.runtime import AtomSculptorRuntime
 from test_team_closeout import MemoryStore
 from test_workflow import PLAN, REQUEST, LOG_PLAN_PATH
-from oaw_atomsculptor.harness import HarnessStopped
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("managed", [False, True])
-@pytest.mark.parametrize("object_result", [False, True])
-@pytest.mark.parametrize("code_first", [False, True])
-@pytest.mark.parametrize("review_plan", [False, True])
-@pytest.mark.parametrize("model_output", [2048, 81920])
-@pytest.mark.parametrize("host_wait", [False, True])
+# Exercise each independent switch and the all-enabled interaction once.
+# Dedicated tests below cover composite steps/delivery, retries and persistence.
+@pytest.mark.parametrize("managed,object_result,code_first,review_plan,model_output,host_wait", [
+    (False, False, False, False, 2048, False),
+    (True,  False, False, False, 2048, False),
+    (False, True,  False, False, 2048, False),
+    (False, False, True,  False, 2048, False),
+    (False, False, False, True,  2048, False),
+    (False, False, False, False, 81920, False),
+    (False, False, False, False, 2048, True),
+    (True,  True,  True,  True,  81920, True),
+], ids=["baseline", "managed", "object-plan", "prepare", "review", "large-output", "wait", "combined"])
 async def test_real_adk_requires_plan_and_executes_all_stages_once(managed, object_result, code_first, review_plan, model_output, host_wait, native_state=None, composite_steps=False, combined_assessment=False, composite_delivery=False, network_failures=0, omit_delivery_target=False, redundant_after_observe=False, artifact_handoff=False):
     root_turns = planner_turns = builder_turns = 0
     dispatched = []

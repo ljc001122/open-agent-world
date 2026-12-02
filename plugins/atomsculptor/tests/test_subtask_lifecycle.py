@@ -15,7 +15,6 @@ from oaw_atomsculptor.runtime import AtomSculptorRuntime
 from test_execution_steps import setup, prior
 from test_workflow import PLAN, REQUEST, tool
 from test_execution_actions import prepare, request
-import asyncio
 
 ACTION = {"scope": "input_measurement", "artifact": "next.py", "question": "What is the remaining input count?",
           "method": "Read the retained inputs and print the count", "expected_output": "One measured count",

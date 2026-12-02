@@ -8,7 +8,6 @@ from test_optimization_paths import delivery_setup
 from test_execution_actions import request, prepare, declarations
 from oaw_atomsculptor.delivery import run_delivery_step
 from backend.agents.models import ScopedToolDefinition
-from types import SimpleNamespace as NS
 
 
 @pytest.mark.asyncio

@@ -10,7 +10,6 @@ from oaw_atomsculptor.harness import RunEvidence, HarnessStopped
 from oaw_atomsculptor.runtime import _ModelTrace
 from oaw_atomsculptor.workflow import ModellingWorkflow, plan, validate_plan, PLAN_LIMITS
 from test_team_closeout import TYPED_REQUEST
-import hashlib
 
 
 REQUEST = "自编 Python 构建碳纳米管 T 形接头，保存 extxyz，写回并回读。"

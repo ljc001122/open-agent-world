@@ -12,8 +12,6 @@ from test_optimization_paths import delivery_setup
 from test_execution_actions import request, prepare, declarations
 from test_execution_steps import setup
 from test_workflow import tool
-import asyncio
-from google.genai import types
 
 
 def projected(e, functions=()):

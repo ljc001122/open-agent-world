@@ -11,7 +11,6 @@ from google.genai import types
 
 from oaw_atomsculptor.execution_steps import source_reader_function
 from test_workflow import PLAN, REQUEST as REQUEST, activate, evidence, tool
-from oaw_atomsculptor.harness import HarnessLimits
 
 
 async def _saved_script(e, path="probe.py", code="print('measurement')"):

@@ -7,8 +7,6 @@ from oaw_atomsculptor.tool_catalog import canonical_tools, phase_tools
 from oaw_atomsculptor.execution_steps import STEP_TOOL_MODES
 from test_execution_actions import prepare, request
 from test_typed_execution import native_sdk_fixture, COMMON
-from types import SimpleNamespace as NS
-from oaw_atomsculptor.execution_steps import STEP_FIELDS
 
 @pytest.mark.asyncio
 async def test_adapter_keeps_selector_order_and_initial_plan_state():

@@ -14,7 +14,6 @@ from oaw_atomsculptor.delivery import run_delivery_step
 from test_workflow import PLAN as PLAN, REQUEST as REQUEST, activate, evidence, execute, tool
 from test_execution_actions import request as request
 from test_execution_steps import prior, setup as step_setup
-import hashlib
 
 
 # ---------------------------------------------------------------- P1: host-filled receipts

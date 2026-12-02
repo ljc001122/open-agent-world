@@ -15,8 +15,6 @@ from oaw_atomsculptor.execution_steps import typed_step_functions, STEP_TOOL_MOD
 from test_execution_actions import request, prepare, declarations
 from test_execution_steps import prior, setup
 from test_workflow import evidence, activate, tool, PLAN, execute
-import hashlib
-from oaw_atomsculptor.harness import HarnessStopped
 
 
 COMMON = dict(sandbox="box", script_path="probe.py", question="Measure one input",

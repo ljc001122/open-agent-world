@@ -8,7 +8,6 @@ from google.adk.models.llm_request import LlmRequest
 
 from oaw_atomsculptor.harness import HarnessLimits, HarnessBudgetReached
 from test_execution_steps import setup, prior
-import asyncio
 
 
 async def begin_optimization(e, objective):

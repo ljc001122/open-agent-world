@@ -6,7 +6,6 @@ import pytest
 
 
 from skill_materialization import skill_scripts
-from pathlib import Path
 SCRIPTS = skill_scripts("structure_inspect")
 spec = importlib.util.spec_from_file_location("structure_validation", SCRIPTS / "structure_validation.py")
 validation = importlib.util.module_from_spec(spec)

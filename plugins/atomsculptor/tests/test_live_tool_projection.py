@@ -10,8 +10,8 @@ from google.genai import types
 from jsonschema import Draft202012Validator
 
 from backend.capabilities.provider import WorldAgentCapabilityProvider
-from backend.tests.conftest import create_node, desktop_test_client_peer
-from backend.tests.test_skill_runtime import runtime_client, setup_skill
+from backend.tests.conftest import create_node, desktop_test_client_peer as desktop_test_client_peer
+from backend.tests.test_skill_runtime import runtime_client as runtime_client, setup_skill
 from open_agent_world.plugin_api.model_runtime import build_scoped_adk_tools
 from oaw_atomsculptor.execution_steps import typed_step_functions
 from oaw_atomsculptor.runtime import _role_definitions

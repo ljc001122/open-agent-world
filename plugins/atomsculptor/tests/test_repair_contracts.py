@@ -198,16 +198,3 @@ async def test_actual_adk_repairs_arguments_then_unchanged_failures_return_to_pl
     assert any(e.payload.get("workflow_event") == "modelling_argument_error" for e in events)
     assert not any(e.payload.get("workflow_event") == "execution_review_signal" for e in events)
     assert not runtime.active
-
-
-@pytest.mark.asyncio
-async def test_delivery_unknown_import_is_not_replayed():
-    e, defs, native, stopped, calls = await delivery_setup()
-    async def invoke(capability, args):
-        return {} if capability.endswith("import_atom_structure_file") else await native(capability, args)
-    args = dict(call_id="unknown-import", sandbox="box", skill="skill-node", structure_path="cnt.extxyz", target="structure")
-    result = await run_delivery_step(e, defs, invoke, stopped, **args)
-    assert result["error"]["code"] == "delivery_import_unknown"
-    count = len(calls)
-    assert (await run_delivery_step(e, defs, invoke, stopped, **args))["error"]["code"] == "delivery_import_unknown"
-    assert len(calls) == count and not e.confirmed

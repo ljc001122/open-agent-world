@@ -11,7 +11,6 @@ from oaw_atomsculptor.actions import collect_script_operation
 from oaw_atomsculptor.execution_steps import STEP_SCHEMA
 from test_workflow import evidence, activate, tool
 from test_execution_actions import request, prepare
-import hashlib
 
 
 async def setup(*, save_error=False, exit_code=0, running=False, cancel_after_save=False, stdout="actual measurement", preparation_error=False, with_plan=True):
