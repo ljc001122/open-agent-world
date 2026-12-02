@@ -44,7 +44,10 @@ async def retain_outputs(execution, staging):
                 run_id=receipt["run_id"], sandbox_id=sandbox, command_id=receipt["id"],
                 workspace_path=workspace_path, sequence=sequence, started_at=receipt["started_at"],
                 authorize=execution._authorize)
-            versions.append({"version_id": record["version_id"], "path": workspace_path})
+            digest = next((row["sha256"] for row in record.get("manifest", ())
+                           if row.get("path") == record.get("name") and not row.get("directory")), None)
+            versions.append({"version_id": record["version_id"], "path": workspace_path,
+                             **({"content_digest": digest} if digest else {})})
         except (OSError, ValueError, DomainError, SandboxError) as error:
             versions.append({"path": workspace_path, "sequence": sequence, "error": type(error).__name__})
     if all("version_id" in version for version in versions):

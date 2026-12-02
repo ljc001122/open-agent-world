@@ -146,7 +146,7 @@ def command_in_profile(arguments, python, environment):
     if kind == 'python':
         # Keep normal cwd/script imports and -c/-m argv semantics. Ignore
         # injected Python settings/user site; the venv excludes system packages.
-        return [python, '-E', '-s', *arguments[1:]]
+        return [python, '-u', '-E', '-s', *arguments[1:]]
     if kind == 'pip':
         return [python, '-I', '-m', 'pip', *arguments[1:]]
     executable = shutil.which(arguments[0], path=environment['PATH'])
@@ -391,7 +391,7 @@ def execute(recipe, package):
     if recipe["mode"] == "python":
         # Keep local script imports while ignoring user site and PYTHONPATH.
         launcher = "import pathlib,runpy,sys;sys.path.insert(0,str(pathlib.Path(sys.argv[1]).parent));sys.argv=sys.argv[1:];runpy.run_path(sys.argv[0],run_name='__main__')"
-        command = [python, "-I", "-c", launcher, script, *sys.argv[2:]]
+        command = [python, "-u", "-I", "-c", launcher, script, *sys.argv[2:]]
     else:
         mode = recipe['mode']
         if mode not in {'node', 'sh', 'bash'}:

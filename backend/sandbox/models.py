@@ -143,6 +143,7 @@ class CommandResult:
     command_id: str | None = None
     concurrent_commands: tuple[Mapping[str, Any], ...] = ()
     working_directory: str = ""
+    saved_outputs: tuple[Mapping[str, Any], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

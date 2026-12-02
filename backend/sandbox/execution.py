@@ -157,7 +157,7 @@ class _CommandExecution:
                 timeout_seconds=self.timeout_seconds or self.services.world.get_card(self.sandbox_id).config.get("command_timeout", 6000),
                 **self.options,
             )
-            return await self._record_result(result)
+            result = await self._record_result(result)
         except asyncio.CancelledError:
             if self.receipt is not None:
                 self.receipt.update(state="cancelled", cancelled=True, timed_out=False, termination_reason="cancelled")
@@ -189,6 +189,7 @@ class _CommandExecution:
                     self.services._execution_secrets.reset(self.secret_token)
                 execution_command_id.reset(command_token)
                 await self.services._refresh_sandbox_write_mounts(self.sandbox_id, agent_id=self.agent_id)
+        return replace(result, saved_outputs=tuple(self.receipt.get("saved_outputs", ())))
 
     def _authorize(self) -> None:
         if self.agent_id is None:
