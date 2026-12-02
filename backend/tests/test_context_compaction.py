@@ -263,6 +263,29 @@ async def test_failure_and_cancellation_keep_checkpoint_and_clear_compacting(ser
     assert services.contexts.statuses(room.id)[session.id][agent.id].state == "high"
 
 
+@pytest.mark.asyncio
+async def test_named_context_keeps_old_checkpoint_and_only_ingests_new_conversation_delta(services, monkeypatch):
+    from backend.agents.context import Checkpoint
+    agent, _, room, session, model, _, _ = await setup_context(services, monkeypatch)
+    old = services.conversations.add_message(room.id, session.id, sender_id=None,
+        sender_kind="user", sender_name="User", content="Original item")
+    future = services.conversations.add_message(room.id, session.id, sender_id=None,
+        sender_kind="user", sender_name="User", content="Next item")
+    store = services.run_manager.store
+    previous = store.create(agent_id=agent.id, context_id=session.id,
+        runtime_provider_id="atomsculptor.adk-team", caller_kind="conversation")
+    store.update_lifecycle(previous.run_id, conversation_max_sequence=old.sequence)
+    current = store.create(agent_id=agent.id, context_id=session.id,
+        runtime_provider_id="atomsculptor.adk-team", caller_kind="conversation")
+    store.update_lifecycle(current.run_id, conversation_max_sequence=future.sequence)
+    scope = session.id + "#atomsculptor:atom_sculptor"
+    services.contexts.save(agent.id, scope, Checkpoint(initialized=True, input_run_id=previous.run_id,
+        contents=[text_content("User: Original item")]), ContextStatus(), session_context_id=session.id)
+    managed = ManagedContext(services.contexts, agent.id, scope, current.run_id, model, "Host frame",
+                             session_context_id=session.id)
+    assert [c["parts"][0]["text"] for c in managed.checkpoint.contents] == [
+        "User: Original item", "User: Next item"]
+    assert managed.checkpoint.cursor == future.sequence
 
 
 @pytest.mark.asyncio

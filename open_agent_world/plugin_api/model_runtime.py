@@ -7,6 +7,14 @@ private backend paths. Optional ADK integrations load only when requested.
 from importlib import import_module
 
 _EXPORTS = {
+    "AdkRunCapabilities": ("backend.agents.adk_runtime", "AdkRunCapabilities"),
+    "AdkRunStream": ("backend.agents.adk_runtime", "AdkRunStream"),
+    "AdkSessions": ("backend.agents.adk_runtime", "AdkSessions"),
+    "adk_connection_model": ("backend.agents.adk_runtime", "adk_connection_model"),
+    "adk_context_budget": ("backend.agents.adk_runtime", "adk_context_budget"),
+    "adk_context_lock": ("backend.agents.adk_runtime", "adk_context_lock"),
+    "apply_adk_output_limit": ("backend.agents.adk_runtime", "apply_adk_output_limit"),
+    "load_adk_bindings": ("backend.agents.adk_runtime", "load_adk_bindings"),
     "build_scoped_adk_tools": ("backend.agents.tools", "build_scoped_adk_tools"),
     "ModelTrace": ("backend.agents.model_observation", "ModelTrace"),
     "model_stream_disconnected": ("backend.agents.model_observation", "model_stream_disconnected"),

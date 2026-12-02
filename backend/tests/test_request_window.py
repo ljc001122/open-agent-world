@@ -168,6 +168,42 @@ async def test_host_handoff_shares_only_one_complete_result_and_revokes_on_new_s
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["rejected", "executed", "signed"])
+async def test_only_proven_rejected_unsigned_arguments_are_projected(native, mode):
+    trace = ModelTrace(asyncio.Queue(), checkpoint_store=native[-1])
+    archive = trace.invocations
+    name = "validate_artifact"
+    arguments = {"sandbox": "embedded parameters " * 6000}
+    response = {"ok": False, "error": {"kind": "argument_validation",
+                                       "command_dispatched": False, "missing_fields": ["path"]}}
+    identity = archive.start_tool("builder", "call", 0, name, arguments)
+    archive.tool_arguments(identity, arguments, overridden=mode != "executed")
+    archive.finish_tool(identity, response)
+    call_part = types.Part(function_call=types.FunctionCall(id="call", name=name, args=arguments),
+                           thought_signature=b"opaque" if mode == "signed" else None)
+    reply = types.Part(function_response=types.FunctionResponse(id="call", name=name, response=response))
+    req = request(contents=[types.Content(role="model", parts=[call_part]),
+                            types.Content(role="user", parts=[reply])])
+    window = RequestWindow(ContextBudget(100000, 512), trace, "builder")
+    original = req.model_copy(deep=True)
+    stats = await window.prepare(req)
+    if mode != "rejected":
+        assert stats["projected_rejected_arguments"] == 0 and req.contents == original.contents
+        assert (await window.read_tool_result(identity))["error"]["code"] == "permission_denied"
+        return
+    assert stats["projected_rejected_arguments"] == 1
+    assert stats["estimated_input_tokens"] < 400
+    assert req.contents[0].parts[0].function_call is None
+    assert identity in req.contents[0].parts[0].text
+    assert req.contents[1].parts[0].function_response is None
+    assert response["error"]["kind"] in req.contents[1].parts[0].text
+    assert archive.records("tools")[identity]["arguments"] == arguments
+    assert window.project_rejected_arguments(req) == 0
+    read = await window.read_tool_result(identity, "/sandbox", offset=10000, limit=20, section="arguments")
+    assert read["text"] == arguments["sandbox"][10000:10020]
+
+
+@pytest.mark.asyncio
 async def test_native_projection_is_reversible_scoped_and_never_changes_full_archive(native):
     *_, checkpoints = native
     trace = ModelTrace(asyncio.Queue(), checkpoint_store=checkpoints)
@@ -202,6 +238,43 @@ async def test_native_projection_is_reversible_scoped_and_never_changes_full_arc
     wrong_role = RequestWindow(window.budget, trace, "planner")
     await wrong_role.prepare(req)
     assert (await wrong_role.read_tool_result(identity))["error"]["code"] == "permission_denied"
+
+
+@pytest.mark.asyncio
+async def test_unknown_window_projects_old_native_exchanges_and_keeps_latest_batch(native):
+    trace = ModelTrace(asyncio.Queue(), checkpoint_store=native[-1])
+    source = 'sample = 1\n' * 1200
+    stdout = 'measured output\n' * 390
+    history = []
+    for call_id in ('old', 'latest'):
+        args, raw = {'source': source, 'path': 'build.py'}, {'stdout': stdout}
+        identity = trace.invocations.start_tool('builder', call_id, 0, 'run_step', args)
+        trace.invocations.finish_tool(identity, raw)
+        history.extend([
+            types.Content(role='model', parts=[types.Part(function_call=types.FunctionCall(
+                id=call_id, name='run_step', args=args))]),
+            types.Content(role='user', parts=[types.Part(function_response=types.FunctionResponse(
+                id=call_id, name='run_step', response=raw))]),
+        ])
+    req = request(contents=history)
+    req.config.tools = [types.Tool(function_declarations=[types.FunctionDeclaration(name='read_tool_result')])]
+    original = req.model_copy(deep=True)
+    window = RequestWindow(ContextBudget(0, 512, known=False), trace, 'builder')
+    stats = await window.prepare(req)
+    assert stats['input_capacity'] is None and not stats['reduced_window']
+    assert stats['projected_archived_arguments'] == 1
+    assert stats['projected_tool_results'] == 0
+    assert req.contents[0].parts[0].function_call is None
+    assert req.contents[1].parts[0].function_response is None
+    assert req.contents[2:] == original.contents[2:]
+    assert stats['estimated_input_tokens'] < request_usage(original)['estimated_input_tokens']
+    archived = json.loads(req.contents[0].parts[0].text.removeprefix('HOST ARCHIVED ACTION '))['reference']['invocation_id']
+    assert (await window.read_tool_result(archived, '/source', offset=6000, limit=30, section='arguments'))['text'] == source[6000:6030]
+    assert trace.invocations.records('tools')[archived]['response']['stdout'] == stdout
+    restored = RequestWindow(ContextBudget(0, 512, known=False), trace, 'builder')
+    await restored.prepare(req)
+    assert (await restored.read_tool_result(archived, '/stdout', limit=20))['text'] == stdout[:20]
+
 
 
 @pytest.mark.asyncio
@@ -489,6 +562,39 @@ async def test_checkpoint_uses_all_available_continuation_space_without_a_prose_
     assert manager.tokens() <= manager.budget.input
     assert calls[0].config.max_output_tokens == 81920
     assert 'checkpoint that fits' in calls[0].contents[0].parts[0].text
+
+
+@pytest.mark.asyncio
+async def test_oversized_checkpoint_retries_with_recent_complete_exchange_folded():
+    calls = []
+    summary = "Verified candidate and completed the latest check. " * 28
+
+    class Model:
+        model = "offline"
+
+        async def generate_content_async(self, request, stream=False):
+            calls.append(request.contents[0].parts[0].text)
+            yield LlmResponse(content=types.Content(role="model", parts=[types.Part(text=summary)]),
+                              finish_reason="STOP")
+
+    from backend.agents.context import estimate
+
+    manager = ManagedContext(MemoryContext(), "agent", "scope", "run", Model(), "Current task",
+                             budget=ContextBudget(8192, 512))
+    recent = [
+        {"role": "model", "parts": [{"function_call": {"id": "latest", "name": "probe", "args": {"x": 1}}}]},
+        {"role": "user", "parts": [{"function_response": {
+            "id": "latest", "name": "probe", "response": {"stdout": "latest receipt " * 300}}}]},
+    ]
+    manager.checkpoint.contents = [text_content("older evidence " * 1000), *recent]
+    manager.overhead = manager.budget.input - estimate(manager._render(" ", recent)) - 100
+    assert manager._cut() == 1
+    await manager.compact()
+    assert len(calls) == 4 and all("latest receipt" not in prompt for prompt in calls[:3])
+    assert all(value in calls[-1] for value in ("function_call", "function_response", "latest receipt"))
+    assert manager.checkpoint.compaction_count == 1
+    assert manager.rendered()[-1] == text_content("Current task")
+    assert manager.tokens() <= manager.budget.input
 
 
 @pytest.mark.asyncio

@@ -252,7 +252,132 @@ class RequestWindow:
             and row["name"] == response.name and row.get("response_complete")]
         return matches[0] if len(matches) == 1 else None
 
-    def project_results(self, request):
+    def project_rejected_arguments(self, request):
+        """Bound failed calls in the working view using complete native receipts."""
+        archive = self.trace.invocations
+        if archive is None or signed_history(request):
+            return 0
+        calls = {}
+        responses = []
+        for content in request.contents:
+            for part in content.parts or []:
+                call = part.function_call
+                if call is not None and call.id:
+                    key = (call.id, call.name)
+                    calls[key] = None if key in calls else part
+                response = part.function_response
+                if response is not None and isinstance(response.response, dict):
+                    error = response.response.get("error")
+                    if (isinstance(error, dict) and error.get("kind") == "argument_validation"
+                            and error.get("command_dispatched") is False):
+                        responses.append(response)
+        if not responses:
+            return 0
+
+        changed = 0
+        rows = None
+        for response in responses:
+            part = calls.get((response.id, response.name))
+            if part is None:
+                continue
+            call = part.function_call
+            arguments = call.args or {}
+            previous = arguments.get("rejected_arguments_reference")
+            if not isinstance(previous, dict) and len(json.dumps(arguments, ensure_ascii=False)) <= 8000:
+                continue
+            if rows is None:
+                rows = archive.records("tools")
+            row = self._record(response, rows)
+            if (row is None or row.get("run_id") != archive.run_id or not row.get("overridden")
+                    or not row.get("arguments_complete") or not row.get("effective_arguments_complete")):
+                continue
+            recorded = row.get("response")
+            if not isinstance(recorded, dict) or recorded.get("error") != response.response["error"]:
+                continue
+            ref = {"invocation_id": row["id"], "section": "arguments", "pointer": ""}
+            self.references.add(row["id"])
+            if previous == ref:
+                continue
+            self._project_exchange_as_text(request, part, call, ref,
+                "Rejected before dispatch; use the error to correct it. Exact submitted arguments remain archived.")
+            changed += 1
+        return changed
+
+    def _restore_text_references(self, request):
+        if self.trace.invocations is None:
+            return
+        rows = None
+        for content in request.contents:
+            for part in content.parts or []:
+                if not isinstance(part.text, str) or not part.text.startswith("HOST ARCHIVED ACTION "):
+                    continue
+                try:
+                    reference = json.loads(part.text.removeprefix("HOST ARCHIVED ACTION "))["reference"]
+                    identity = reference["invocation_id"]
+                except (ValueError, KeyError, TypeError):
+                    continue
+                if rows is None:
+                    rows = self.trace.invocations.records("tools")
+                row = rows.get(identity)
+                if (row and row.get("run_id") == self.trace.invocations.run_id and row.get("role") == self.role
+                        and row.get("state") == "returned" and row.get("response_complete")):
+                    self.references.add(identity)
+
+    def _project_exchange_as_text(self, request, part, call, reference, note):
+        # Replace both halves together. This preserves pairing constraints and
+        # avoids teaching the model invalid arguments through synthetic calls.
+        part.function_call = None
+        part.text = "HOST ARCHIVED ACTION " + json.dumps({"tool": call.name,
+            "reference": reference, "note": note}, ensure_ascii=False)
+        for content in request.contents:
+            for reply in content.parts or []:
+                response = reply.function_response
+                if response and response.id == call.id and response.name == call.name:
+                    reply.function_response = None
+                    reply.text = "HOST ARCHIVED RESULT " + json.dumps({"invocation_id": reference["invocation_id"],
+                        "section": "response", "pointer": "", "error": response.response.get("error") if isinstance(response.response, dict) else None,
+                        "summary": _preview(response.response, text_limit=300, item_limit=2, field_limit=6),
+                        "note": "Read only the needed archived field with read_tool_result."})
+
+    def project_archived_arguments(self, request, recent):
+        """Keep old, settled large arguments reachable by their native references."""
+        archive = self.trace.invocations
+        if archive is None:
+            return 0
+        responses = {(part.function_response.id, part.function_response.name): part.function_response
+                     for content in request.contents for part in content.parts or [] if part.function_response}
+        rows, changed = None, 0
+        for content in request.contents:
+            for part in content.parts or []:
+                call = part.function_call
+                if call is None or not call.id or (call.id, call.name) in recent:
+                    continue
+                args = call.args or {}
+                ref = args.get("archived_arguments_reference")
+                if not isinstance(ref, dict) and len(json.dumps(args, ensure_ascii=False)) <= 8000:
+                    continue
+                response = responses.get((call.id, call.name))
+                if response is None:
+                    continue
+                if rows is None:
+                    rows = archive.records("tools")
+                row = self._record(response, rows)
+                if (row is None or row.get("run_id") != archive.run_id or not row.get("arguments_complete")
+                        or ("effective_arguments" in row and not row.get("effective_arguments_complete"))):
+                    continue
+                reference = {"invocation_id": row["id"], "section": "arguments", "pointer": ""}
+                if ref == reference:
+                    self.references.add(row["id"])
+                    continue
+                if args not in (row.get("arguments"), row.get("effective_arguments")):
+                    continue
+                self.references.add(row["id"])
+                self._project_exchange_as_text(request, part, call, reference,
+                    "Completed historical action; this summary is not a callable argument template.")
+                changed += 1
+        return changed
+
+    def project_results(self, request, *, historical=False, recent=()):
         if signed_history(request):
             return 0
         changed = 0
@@ -260,7 +385,10 @@ class RequestWindow:
         for content in request.contents:
             for part in getattr(content, "parts", None) or []:
                 response = getattr(part, "function_response", None)
-                if response is None or self._bounded_read(response) is not None:
+                if response is None:
+                    continue
+                older = historical and (response.id, response.name) not in recent
+                if not older and self._bounded_read(response) is not None:
                     continue
                 # A persisted working checkpoint may already contain a projection.
                 # Re-authorize it only against this Run's returned native record.
@@ -277,7 +405,7 @@ class RequestWindow:
                         # Refresh an older opaque view from its complete native
                         # archive, including after checkpoint restoration.
                         refresh_projection = True
-                if not refresh_projection and len(json.dumps(response.response, ensure_ascii=False)) <= 8000:
+                if not refresh_projection and len(json.dumps(response.response, ensure_ascii=False)) <= (4000 if older else 8000):
                     continue
                 if rows is None and self.trace.invocations is not None:
                     rows = self.trace.invocations.records("tools")
@@ -285,9 +413,25 @@ class RequestWindow:
                 if row is None:
                     continue  # No archive means there is no honest retrieval reference.
                 self.references.add(row["id"])
-                preview = _preview(row.get("response", {}))
+                preview = (_preview(row["response"], text_limit=400, item_limit=2, field_limit=8)
+                           if older else _preview(row["response"]))
+                raw = row.get("response", {})
+                if isinstance(raw, dict) and raw.get("ok") is False and isinstance(raw.get("diagnostics"), dict):
+                    # Failure-first view with original archive pointers. Do not let
+                    # duplicated stdout/runner metadata evict the actual diagnosis.
+                    preview = {k: _preview(v, pointer=_pointer_child("", k), text_limit=400, item_limit=2, field_limit=8)
+                               if k in {"ok", "error", "diagnostics", "target", "revision"} else
+                               {"read_pointer": _pointer_child("", k), "truncated": True}
+                               for k,v in raw.items()}
                 if len(json.dumps(preview, ensure_ascii=False)) > 6000:
-                    preview = _preview(row.get("response", {}), text_limit=400, item_limit=2, field_limit=8)
+                    if isinstance(raw, dict) and isinstance(raw.get("diagnostics"), dict):
+                        preview = {"ok": raw.get("ok"), "error": _preview(raw.get("error"), pointer="/error", text_limit=400, item_limit=2, field_limit=4),
+                                   "diagnostics": {k: _preview(v, pointer=_pointer_child("/diagnostics", k), text_limit=200, item_limit=2, field_limit=4)
+                                                   if k != "values" else {"read_pointer": "/diagnostics/values", "truncated": True}
+                                                   for k,v in raw["diagnostics"].items()},
+                                   "read_pointer": "", "truncated": True}
+                    else:
+                        preview = _preview(raw, text_limit=400, item_limit=2, field_limit=8)
                 if len(json.dumps(preview, ensure_ascii=False)) > 6000:
                     # Never cut serialized JSON: that erases later fields and
                     # teaches the model paths belonging only to the preview.
@@ -397,8 +541,28 @@ class RequestWindow:
             "truncated": offset > 0 or offset + limit < len(text)}
 
     async def prepare(self, request, *, provider_overflow=False):
+        from .adk_runtime import apply_adk_output_limit
+        apply_adk_output_limit(request, default=self.budget.request_output)
+        self._restore_text_references(request)
         coalesced = coalesce_unsigned_thoughts(request)
-        projected = self.project_results(request)
+        projected_arguments = self.project_rejected_arguments(request)
+        config = getattr(request, "config", None)
+        tools = getattr(config, "tools", None) or []
+        # An unknown provider window has no numeric capacity to trigger a
+        # reducer. Keep the current tool exchange and reference older records
+        # using the same native archive reader before history accumulates.
+        historical = (not self.budget.known and self.trace.invocations is not None
+                      and not signed_history(request) and not getattr(request, "previous_interaction_id", None)
+                      and not getattr(request, "cache_config", None) and not getattr(config, "cached_content", None)
+                      and any(decl.name == "read_tool_result" for tool in tools
+                              for decl in (getattr(tool, "function_declarations", None) or [])))
+        recent, archived_arguments = set(), 0
+        if historical:
+            recent = next((calls for content in reversed(request.contents)
+                           if (calls := {(part.function_call.id, part.function_call.name)
+                                       for part in content.parts or [] if part.function_call})), set())
+            archived_arguments = self.project_archived_arguments(request, recent)
+        projected = self.project_results(request, historical=historical, recent=recent)
         stats = request_usage(request)
         # Measure what will actually be sent after cheap archived-result
         # projection. Do not tokenize a discarded multi-megabyte result first.
@@ -432,6 +596,7 @@ class RequestWindow:
         stats.update(input_capacity=capacity, known_window=self.budget.known,
             coalesced_thought_parts=coalesced,
             calibrated_input_tokens=calibrated, projected_tool_results=projected,
+            projected_rejected_arguments=projected_arguments, projected_archived_arguments=archived_arguments,
             before_compaction_input_tokens=before, role=self.role, scope=self.scope,
             referenced_tool_results=len(self.references), reduced_window=reduced_window,
             compaction_seconds=compaction_seconds,

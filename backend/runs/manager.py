@@ -1185,14 +1185,14 @@ class RunManager:
 
     def uses_oaw_context(self, card: Card) -> bool:
         """Ownership, not core.agent membership, selects host compaction."""
-        from backend.agents.google_adk import GoogleAdkAgentRuntime
         provider_id = card.config.get("runtime_provider_id") or self.default_runtime_provider_id
-        if provider_id != "google.adk":
-            return False
         installed = self._providers.get(provider_id)
         if installed is not None:
-            return type(installed) is GoogleAdkAgentRuntime and installed.context_store is not None
-        return (self.plugins.has_runtime_provider(provider_id)
+            return installed.uses_managed_conversation is True
+        # Context status is also queried on a newly constructed host before
+        # restoring Agent records. The known built-in need not load the SDK
+        # just to display a durable checkpoint; plugins opt in when installed.
+        return (provider_id == "google.adk" and self.plugins.has_runtime_provider(provider_id)
                 and self.plugins.runtime_provider_owner_id(provider_id) == "open-agent-world.core")
 
     def runtime_provider_id_for_agent(self, agent_id: str) -> str | None:

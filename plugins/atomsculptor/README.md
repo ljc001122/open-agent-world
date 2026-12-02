@@ -7,8 +7,8 @@ revisioned documents with stable atom IDs, cells, periodic boundaries and layers
 ## Install
 
 Install the `.oawpack` through **Library → Packs → Install Pack from File...**
-and follow its dependency/restart instructions. This Pack declares Plugin API
-1.35; use a compatible host. See [the source manifest](oaw.pack.toml) for its
+and follow its dependency/restart instructions. This Pack requires Plugin API
+1.53 for OAW's shared ADK runtime; install it with a compatible host. See [the source manifest](oaw.pack.toml) for its
 managed environments and feature prerequisites.
 
 From a source checkout, run OAW setup with `--plugin-path plugins/atomsculptor`

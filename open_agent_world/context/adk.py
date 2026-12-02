@@ -106,6 +106,10 @@ class AdkRequestCompactor:
         return PreparedContext(rendered, updated, requested_output, size, compacted)
 
 
+class _CheckpointBudgetExceeded(RuntimeError):
+    """The selected continuation leaves too little room for a checkpoint."""
+
+
 class AdkContextCompactor:
     """Shared read-only summary execution; persistence remains with the caller.
 
@@ -129,10 +133,27 @@ class AdkContextCompactor:
             raise ValueError('A context cut must end at a complete tool exchange')
         if not cut and not summary:
             return summary, contents, 0
+        try:
+            return await self._compact_at_cut(summary, contents, render, overhead, plan, cut)
+        except _CheckpointBudgetExceeded:
+            # Give the checkpoint more room by folding only complete exchanges.
+            # Protected inputs stay in the renderer even at the last safe cut.
+            later_cut = history_cut(contents, 0)
+            if later_cut <= cut:
+                raise
+            more_room = self._checkpoint_allowance(contents[later_cut:], render, overhead, plan)
+            if more_room <= self._checkpoint_allowance(contents[cut:], render, overhead, plan):
+                raise
+            return await self._compact_at_cut(summary, contents, render, overhead, plan, later_cut)
+
+    def _checkpoint_allowance(self, tail, render, overhead, plan):
+        return min(plan.summary, plan.target - self._estimate(render(' ', tail)) - overhead)
+
+    async def _compact_at_cut(self, summary, contents, render, overhead, plan, cut):
         tail = contents[cut:]
-        allowance = min(plan.summary, plan.target - self._estimate(render(' ', tail)) - overhead)
+        allowance = self._checkpoint_allowance(tail, render, overhead, plan)
         if allowance <= self._estimate(''):
-            raise RuntimeError('Context compaction has no room for a checkpoint beside the current message and tool definitions; retained context is unchanged.')
+            raise _CheckpointBudgetExceeded('Context compaction has no room for a checkpoint beside the current message and tool definitions; retained context is unchanged.')
         source = encoded([summary, contents[:cut]])
         candidate = ''
         while source:
@@ -150,7 +171,7 @@ class AdkContextCompactor:
         if candidate_size >= self._estimate(render(summary, contents)) + overhead:
             raise RuntimeError('Context compaction did not reduce the rendered input; retained context is unchanged.')
         if candidate_size > plan.target:
-            raise RuntimeError(f'Context compaction exceeded its continuation budget ({candidate_size} estimated tokens, target {plan.target}); retained context is unchanged.')
+            raise _CheckpointBudgetExceeded(f'Context compaction exceeded its continuation budget ({candidate_size} estimated tokens, target {plan.target}); retained context is unchanged.')
         return candidate, tail, cut
 
     async def _summary_responses(self, request):
@@ -236,6 +257,6 @@ class AdkContextCompactor:
                         request.contents[0].parts[0].text = correction + request.contents[0].parts[0].text
                     if self._estimate(request.model_dump(mode="json", exclude_none=True)) + request.config.max_output_tokens <= self.budget.limit:
                         continue
-                raise RuntimeError(f"Context compaction checkpoint exceeds its budget ({size} estimated tokens, budget {allowance}); retained context is unchanged.")
+                raise _CheckpointBudgetExceeded(f"Context compaction checkpoint exceeds its budget ({size} estimated tokens, budget {allowance}); retained context is unchanged.")
             return result.strip()
         raise AssertionError("unreachable")

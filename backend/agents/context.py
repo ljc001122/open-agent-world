@@ -89,7 +89,6 @@ class ContextBudget:
         return cls(window or 0, resolved.output, resolved.known, resolved.max_output,
                    use_provider_output=resolved.use_provider_output)
 
-
     @property
     def input(self) -> int:
         return max(0, self.limit - self.output) if self.known else 0
@@ -116,6 +115,7 @@ class Checkpoint:
     estimate_method: str = ""
     pending_messages: dict[str, str] = field(default_factory=dict)
     input_run_id: str | None = None
+    conversation_cursor_session: str | None = None
 
 
 class ContextStore:
@@ -150,6 +150,7 @@ class ContextStore:
         session_id: str,
         *,
         max_sequence: int | None = None,
+        runtime_provider_id: str = "google.adk",
     ) -> list[dict]:
         from backend.conversations.store import ConversationStore
         with self.database.locked() as db:
@@ -167,7 +168,7 @@ class ContextStore:
         for row in rows:
             checkpoint.cursor = max(checkpoint.cursor, int(row["sequence"]))
             if (checkpoint.initialized and row["sender_id"] == agent_id and row["run_id"]
-                    and row["provider_id"] == "google.adk"):
+                    and row["provider_id"] == runtime_provider_id):
                 continue  # Already retained from this runtime, including tools.
             # Streaming peers can finalize an older sequence after newer user
             # messages arrive. Track only their changing text; immutable tool
@@ -325,19 +326,39 @@ class ManagedContext(AdkContextCompactor):
             self.checkpoint.measured_tokens = None
         self.checkpoint.model = model.model
         self._repair_interrupted_tools()
-        session = store.session(context_id)
+        self.runtime_provider_id = "google.adk"
+        session = store.session(session_context_id or context_id)
+        self.conversation_session_id = session["id"] if session else None
         if session:
             with store.database.locked() as db:
                 run = db.execute(
-                    "SELECT lifecycle_json FROM runs WHERE run_id=?", (run_id,)
+                    "SELECT lifecycle_json, runtime_provider_id FROM runs WHERE run_id=?", (run_id,)
                 ).fetchone()
+                # A legacy named checkpoint already contains the transcript
+                # delivered to its last Run as text. Resume the native cursor
+                # at that Run's recorded input boundary rather than appending
+                # the same messages again. Do not guess if it has no boundary.
+                previous = None
+                if (session_context_id and context_id != session_context_id
+                        and not self.checkpoint.conversation_cursor_session
+                        and self.checkpoint.initialized and self.checkpoint.input_run_id):
+                    previous = db.execute("""SELECT lifecycle_json FROM runs
+                        WHERE run_id=? AND agent_id=? AND context_id=?""",
+                        (self.checkpoint.input_run_id, agent_id, session_context_id)).fetchone()
+            if previous:
+                boundary = json.loads(previous["lifecycle_json"] or "{}").get("conversation_max_sequence")
+                # A legacy Run with a cropped in-progress message still
+                # advances only to its explicit recorded input boundary.
+                if type(boundary) is int:
+                    self.checkpoint.cursor = max(self.checkpoint.cursor, boundary)
+            self.checkpoint.conversation_cursor_session = self.conversation_session_id
+            if run:
+                self.runtime_provider_id = run["runtime_provider_id"]
             lifecycle = json.loads(run["lifecycle_json"] or "{}") if run else {}
             limit = lifecycle.get("conversation_max_sequence")
             self.checkpoint.contents.extend(store.conversation_delta(
-                self.checkpoint,
-                agent_id,
-                context_id,
-                max_sequence=int(limit) if isinstance(limit, int) else None,
+                self.checkpoint, agent_id, self.conversation_session_id,
+                max_sequence=limit if type(limit) is int else None, runtime_provider_id=self.runtime_provider_id,
             ))
             # A host work notification has no user message in the conversation
             # ledger. Include that invocation input as well as the normal delta.
@@ -407,12 +428,13 @@ class ManagedContext(AdkContextCompactor):
         self._ingest(current, snapshot=True)
         pending = []
         incoming = []
-        if self.input_provider is not None:
+        if self.input_provider is not None and self.conversation_session_id is not None:
             pending = await self.input_provider.pending_conversation_input(self.agent_id, self.run_id)
         if pending:
             incoming = self.store.conversation_delta(
-                self.checkpoint, self.agent_id, self.context_id,
-                max_sequence=max(message["sequence"] for message in pending))
+                self.checkpoint, self.agent_id, self.conversation_session_id,
+                max_sequence=max(message["sequence"] for message in pending),
+                runtime_provider_id=self.runtime_provider_id)
             self.checkpoint.contents.extend(incoming)
         if working_transform is not None:
             # Adapters may retain a bounded unsigned reasoning tail in the
@@ -426,7 +448,8 @@ class ManagedContext(AdkContextCompactor):
         window = self.trace.context_windows.get(self.trace_role) if self.trace is not None else None
         if window is not None:
             working = llm_request.model_copy(update={"contents": [types.Content.model_validate(c) for c in self.checkpoint.contents]})
-            if window.project_results(working):
+            projected_arguments = window.project_rejected_arguments(working)
+            if window.project_results(working) or projected_arguments:
                 self.checkpoint.contents = [c.model_dump(mode="json", exclude_none=True) for c in working.contents]
                 self.checkpoint.measured_tokens = None
         self.overhead = estimate(llm_request.config.model_dump(mode="json", exclude_none=True))

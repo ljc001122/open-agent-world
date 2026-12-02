@@ -24,6 +24,12 @@ Use the minimum version required by every API your Pack calls. Older feature
 levels remain compatible unless the contract explicitly states otherwise. The
 following requirements are API facts, not desktop release availability.
 
+Plugin API 1.53 exposes the host ADK model, session and stream helpers in
+`open_agent_world.plugin_api.model_runtime`. A runtime that owns canonical
+Conversation input can opt in through `RuntimeProvider.uses_managed_conversation`.
+Ordinary and specialized Agents can share the ADK execution path while defining
+different role graphs and tool policies.
+
 Plugin API 1.52 adds `PluginContext.start_worker`, `PackWorkerSpec`,
 `PackWorkerExecutionRequest`, `PreparedPackWorker` and `PackWorker`, reusing the host runtime transport for
 fixed Pack workers. It centralizes process cleanup, logs and native environment

@@ -42,7 +42,7 @@ def _catalog_config_schema(model: type[BaseModel]) -> dict[str, Any]:
     # on every Library read/placement blocks the server's event loop.
     return model.model_json_schema()
 
-PLUGIN_API_VERSION = "1.52"
+PLUGIN_API_VERSION = "1.53"
 _IDENTIFIER = re.compile(r"^[a-z][a-z0-9]*(?:[._:/-][a-z0-9]+)*$")
 _API_VERSION = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)$")
 

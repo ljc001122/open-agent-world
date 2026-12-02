@@ -55,17 +55,31 @@ class BlockingToolProvider(WorldAgentCapabilityProvider):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('managed', [False, True])
-async def test_message_during_b_reaches_next_model_call_without_another_run(data_root, monkeypatch, managed):
+@pytest.mark.parametrize('runtime_kind', ['bare', 'managed', 'atomsculptor'])
+async def test_message_during_b_reaches_next_model_call_without_another_run(data_root, monkeypatch, runtime_kind):
     services = create_services(Settings.for_data_root(data_root))
     provider = BlockingToolProvider(services)
     model = ToolSequenceModel()
-    runtime = GoogleAdkAgentRuntime(provider, context_store=services.contexts if managed else None)
-    monkeypatch.setattr(runtime, '_adk_model', lambda _: model)
-    services.install_runtime_provider('google.adk', runtime, default=True)
+    if runtime_kind == 'atomsculptor':
+        from types import SimpleNamespace
+        from oaw_atomsculptor.runtime import AtomSculptorRuntime
+        from open_agent_world.plugin_api import RuntimeModelConnection
+
+        resolver = SimpleNamespace(context_limits=lambda _: (32768, 2048),
+            resolve_runtime=lambda _: RuntimeModelConnection('openai', 'input-test', 'https://model.invalid', None))
+        runtime = AtomSculptorRuntime(provider, model_connection_resolver=resolver, context_store=services.contexts)
+        monkeypatch.setattr(runtime, '_model', lambda *_: model)
+        services.install_runtime_provider('atomsculptor.adk-team', runtime)
+        card = CardCreate(type='atomsculptor.agent', name='Worker',
+                          config={'model': 'oaw:model:fixture', 'execution_mode': 'builder'})
+    else:
+        runtime = GoogleAdkAgentRuntime(provider, context_store=services.contexts if runtime_kind == 'managed' else None)
+        monkeypatch.setattr(runtime, '_adk_model', lambda _: model)
+        services.install_runtime_provider('google.adk', runtime, default=True)
+        card = CardCreate(type='agent', name='Worker',
+                          config={'model': 'openai/input-test', 'max_concurrent_runs': 2})
     try:
-        agent = await services.create_card(CardCreate(type='agent', name='Worker',
-            config={'model': 'openai/input-test', 'max_concurrent_runs': 2}))
+        agent = await services.create_card(card)
         room = await services.create_card(CardCreate(type='conversation', name='Room'))
         await services.create_edge(EdgeCreate(source=agent.id, target=room.id, relationship='participate'))
         session = await services.create_conversation_session(room.id, ConversationSessionCreate(participant_ids=[agent.id]))

@@ -132,6 +132,8 @@ class RuntimeProvider(ABC):
     # Compatibility declaration by trusted adapters. All agent-generated command
     # execution must use the host-selected SDK or authorized Sandbox tools.
     supports_managed_execution: bool = False
+    # This runtime consumes and acknowledges canonical Conversation input.
+    uses_managed_conversation: bool = False
 
     async def notify_input(self, run_id: str) -> None:
         """Wake an active provider after durable input arrives; no receipt implied.

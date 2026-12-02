@@ -4,19 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import importlib.metadata
 from collections.abc import AsyncIterator, Mapping
 from contextlib import aclosing
-from dataclasses import dataclass, replace
 from typing import Any
 
 from ._state import AgentRecord, validate_agent_config
 from .base import AgentCapabilityProvider, RuntimeProvider
 from .context import ContextBudget, ContextStore
-from .model_observation import ModelTrace, model_stream_disconnected, multiplex_adk_events
+from .model_observation import ModelTrace
+from .adk_runtime import (AdkBindings as _AdkBindings, load_adk_bindings as _load_adk_bindings,
+                          AdkRunCapabilities, AdkRunStream, AdkSessions, adk_connection_model, adk_context_budget, adk_context_lock)
 from .models import (
     AgentConfig,
-    AgentDependencyError,
     AgentEvent,
     AgentEventType,
     AgentInfo,
@@ -30,35 +29,6 @@ from .adk_tool_errors import on_tool_error
 from backend.runs.models import InvocationContext, RunStatus, RuntimeInput
 
 
-@dataclass(frozen=True, slots=True)
-class _AdkBindings:
-    Agent: Any
-    App: Any
-    Runner: Any
-    InMemorySessionService: Any
-    types: Any
-
-
-def _load_adk_bindings() -> _AdkBindings:
-    try:
-        version = importlib.metadata.version("google-adk")
-        major, minor, *_ = (int(part) for part in version.split(".")[:2])
-        if major != 2 or minor < 8:
-            raise AgentDependencyError(
-                f"Google ADK >=2.8,<3 is required; installed version is {version}"
-            )
-        from google.adk.agents import Agent
-        from google.adk.apps import App
-        from google.adk.runners import Runner
-        from google.adk.sessions import InMemorySessionService
-        from google.genai import types
-    except (ImportError, importlib.metadata.PackageNotFoundError) as exc:
-        raise AgentDependencyError(
-            "Google ADK runtime selected but google-adk>=2.8,<3 is not installed"
-        ) from exc
-    return _AdkBindings(Agent, App, Runner, InMemorySessionService, types)
-
-
 class GoogleAdkAgentRuntime(RuntimeProvider):
     """Independent ADK state per Agent and optional conversation context.
 
@@ -68,6 +38,10 @@ class GoogleAdkAgentRuntime(RuntimeProvider):
     """
 
     supports_managed_execution = True
+
+    @property
+    def uses_managed_conversation(self):
+        return self.context_store is not None
 
     def __init__(
         self,
@@ -83,8 +57,9 @@ class GoogleAdkAgentRuntime(RuntimeProvider):
         self._adk = adk_bindings or _load_adk_bindings()
         self._sessions = self._adk.InMemorySessionService()
         self._records: dict[str, AgentRecord] = {}
-        self._context_sessions: dict[tuple[str, str], str] = {}
         self._records_lock = asyncio.Lock()
+        self._adk_sessions = AdkSessions(app_name, self._user_id, self._session_id, lock=self._records_lock)
+        self._context_sessions = self._adk_sessions.ids
         self._litellm_connection: dict[str, str] = {}
         self.model_connections = model_connections
         self.context_store = context_store
@@ -109,12 +84,8 @@ class GoogleAdkAgentRuntime(RuntimeProvider):
         async with self._records_lock:
             if config.agent_id in self._records:
                 raise AgentStateError(f"agent already exists: {config.agent_id}")
-            session = await self._sessions.create_session(
-                app_name=self._app_name,
-                user_id=self._user_id(config.agent_id),
-                session_id=self._session_id(config.agent_id),
-            )
-            record = AgentRecord(config=config, session_id=session.id)
+            session_id = await self._adk_sessions.create(self._sessions, config.agent_id, None)
+            record = AgentRecord(config=config, session_id=session_id)
             self._records[config.agent_id] = record
             return record.info()
 
@@ -130,35 +101,13 @@ class GoogleAdkAgentRuntime(RuntimeProvider):
 
     async def delete_agent(self, agent_id: str) -> None:
         record = await self._record(agent_id)
-        session_ids = [record.session_id]
-        session_ids.extend(
-            value
-            for (candidate_id, _), value in self._context_sessions.items()
-            if candidate_id == agent_id
-        )
-        for session_id in session_ids:
-            await self._sessions.delete_session(
-                app_name=self._app_name,
-                user_id=self._user_id(agent_id),
-                session_id=session_id,
-            )
+        await self._adk_sessions.delete_agent(self._sessions, agent_id)
         async with self._records_lock:
             if self._records.get(agent_id) is record:
                 del self._records[agent_id]
-            self._context_sessions = {
-                key: value
-                for key, value in self._context_sessions.items()
-                if key[0] != agent_id
-            }
 
     async def delete_context(self, agent_id: str, context_id: str) -> None:
-        async with self._records_lock:
-            key = (agent_id, context_id)
-            session_id = self._context_sessions.get(key)
-            if session_id is not None:
-                await self._sessions.delete_session(app_name=self._app_name,
-                    user_id=self._user_id(agent_id), session_id=session_id)
-                self._context_sessions.pop(key, None)
+        await self._adk_sessions.delete(self._sessions, agent_id, context_id)
 
     async def execute(
         self,
@@ -166,14 +115,7 @@ class GoogleAdkAgentRuntime(RuntimeProvider):
         context: InvocationContext,
         runtime_input: RuntimeInput,
     ) -> AsyncIterator[AgentEvent]:
-        if self.context_store is None:
-            async with aclosing(self._execute(config, context, runtime_input)) as events:
-                async for event in events:
-                    yield event
-            return
-        # Different sessions may run together; one session x Agent must serialize
-        # checkpoint reads/updates even if the Agent permits concurrent Runs.
-        async with self.context_store.lock(context.agent_id, context.context_id or ""):
+        async with adk_context_lock(self.context_store, context.agent_id, context.context_id):
             async with aclosing(self._execute(config, context, runtime_input)) as events:
                 async for event in events:
                     yield event
@@ -194,7 +136,7 @@ class GoogleAdkAgentRuntime(RuntimeProvider):
         if self.context_store is not None:
             # The durable OAW checkpoint owns replay. Keep ADK's transient event
             # log bounded between invocations without discarding session state.
-            session_args = dict(app_name=self._app_name, user_id=self._user_id(agent_id), session_id=session_id)
+            session_args = self._adk_sessions.address(agent_id, session_id)
             from open_agent_world.context.adk import reset_transient_session
             await reset_transient_session(self._sessions, **session_args)
 
@@ -202,7 +144,6 @@ class GoogleAdkAgentRuntime(RuntimeProvider):
             record.config = config
             record.last_error = None
         run_id = context.run_id
-        final_text = ""
         run_secret = None
         managed = None
         try:
@@ -222,24 +163,9 @@ class GoogleAdkAgentRuntime(RuntimeProvider):
                             timestamp=event.timestamp, run_status=event.run_status,
                         )
                 return
-            capability_invocations = 0
             database = getattr(self.context_store, "database", None) or getattr(self.reasoning_store, "database", None)
-            from backend.runs.tool_receipts import RunToolReceipts
-            receipt_baseline = (len(RunToolReceipts(database).list_run(run_id))
-                                if database is not None else 0)
-            provider = self._provider
-
-            class _TrackedProvider:
-                async def list_tools(self, selected_agent_id: str):
-                    return await provider.list_tools(selected_agent_id)
-
-                async def invoke_tool(self, selected_agent_id: str, capability_id: str,
-                                      arguments: Mapping[str, Any]):
-                    nonlocal capability_invocations
-                    capability_invocations += 1
-                    return await provider.invoke_tool(selected_agent_id, capability_id, arguments)
-
-            tools = build_scoped_adk_tools(_TrackedProvider(), agent_id, definitions)
+            invocation = AdkRunCapabilities(self._provider, database, run_id)
+            tools = build_scoped_adk_tools(invocation, agent_id, definitions)
             run_secret = getattr(selected_model, "_additional_args", {}).get("api_key")
             from backend.runs.model_checkpoints import RunModelCheckpoints
             checkpoint_store = (RunModelCheckpoints(database, run_id, api_key=run_secret,
@@ -251,7 +177,8 @@ class GoogleAdkAgentRuntime(RuntimeProvider):
             traced = trace.callbacks("agent")
             from .request_window import RequestWindow, ContextCapabilities
             resolved = getattr(selected_model, "model", record.config.model)
-            window = RequestWindow(self._context_budget(record.config.model, resolved), trace, "agent",
+            budget = self._context_budget(record.config.model, resolved)
+            window = RequestWindow(budget, trace, "agent",
                                    capabilities=ContextCapabilities.for_model(selected_model))
             if trace.invocations is not None:
                 from google.adk.tools import FunctionTool
@@ -263,7 +190,7 @@ class GoogleAdkAgentRuntime(RuntimeProvider):
                 selected_model = model
                 managed = ManagedContext(self.context_store, agent_id, context.context_id or "",
                                          run_id, model, prompt.strip(),
-                                         budget=self._context_budget(record.config.model, model.model),
+                                         budget=budget if model.model == resolved else self._context_budget(record.config.model, model.model),
                                          input_provider=self._provider if hasattr(self._provider, "pending_conversation_input") else None)
                 managed.trace, managed.trace_role = trace, "agent"
                 window.reducer = getattr(managed, "reduce_final_request", None)
@@ -307,129 +234,37 @@ class GoogleAdkAgentRuntime(RuntimeProvider):
                 tools=tools,
                 **context_options,
             )
-            app = self._adk.App(name=self._app_name, root_agent=agent)
-            message = self._adk.types.Content(
-                role="user",
-                parts=[self._adk.types.Part.from_text(text=prompt.strip())],
-            )
-            pending_call_ids: dict[str, list[str]] = {}
-            completed_tool_count = 0
-            final_response_seen = False
-            auto_retry = False
-            async with self._adk.Runner(
-                app=app, session_service=self._sessions
-            ) as runner:
-                from google.adk.agents.run_config import RunConfig, StreamingMode
-
-                stream = runner.run_async(
-                    user_id=self._user_id(agent_id), session_id=session_id,
-                    new_message=message,
-                    run_config=RunConfig(streaming_mode=StreamingMode.SSE),
-                )
-                try:
-                    async with aclosing(multiplex_adk_events(stream, trace_queue, trace)) as events:
-                        async for kind, item in events:
-                            if kind == "progress":
-                                yield AgentEvent(agent_id, run_id, AgentEventType.PROGRESS, item)
-                                continue
-                            if getattr(item, "partial", False):
-                                partial_content = getattr(item, "content", None)
-                                trace.note_activity("agent", partial_content)
-                                trace.observe_partial("agent", partial_content)
-                                continue
-                            if managed is not None:
-                                managed.observe(item)
-                            if item.is_final_response():
-                                final_response_seen = True
-                            trace.observe_tool_exchange("agent", getattr(item, "content", None))
-                            async for translated in self._translate_event(record, run_id, item):
-                                if translated.type in {AgentEventType.TOOL_STARTED, AgentEventType.TOOL_COMPLETED}:
-                                    from backend.runs.invocation_logs import tool_identity
-                                    identity = ({"archive_id": tool_identity("agent", translated.payload["call_id"], trace.run_attempt)}
-                                                if trace.invocations is not None and translated.payload.get("call_id") else {})
-                                    translated = replace(translated, payload={**translated.payload, "role": "agent",
-                                        "run_attempt": trace.run_attempt, **identity})
-                                if translated.type == AgentEventType.TOOL_STARTED:
-                                    call_id = translated.payload.get("call_id")
-                                    if isinstance(call_id, str) and call_id:
-                                        pending_call_ids.setdefault(str(translated.payload["name"]), []).append(call_id)
-                                elif translated.type == AgentEventType.TOOL_COMPLETED:
-                                    completed_tool_count += 1
-                                    candidates = pending_call_ids.get(str(translated.payload["name"]), [])
-                                    call_id = translated.payload.get("call_id")
-                                    if call_id in candidates:
-                                        candidates.remove(call_id)
-                                    elif not call_id and candidates:
-                                        candidates.pop(0)
-                                elif translated.type == AgentEventType.MESSAGE:
-                                    final_text = str(translated.payload.get("text", final_text))
-                                yield translated
-                except Exception as exc:
-                    waiting = trace.waiting()
-                    exhausted = getattr(exc, "request_recovery_exhausted", False)
-                    if waiting and waiting.get("phase") == "model" and (exhausted or model_stream_disconnected(exc)):
-                        preview = trace.interrupted_reasoning("agent")
-                        if preview is not None:
-                            yield AgentEvent(agent_id, run_id, AgentEventType.PROGRESS, preview)
-                        for tool_name, call_ids in pending_call_ids.items():
-                            for call_id in call_ids:
-                                yield AgentEvent(agent_id, run_id, AgentEventType.TOOL_COMPLETED, {
-                                    "name": tool_name, "call_id": call_id,
-                                    "success": False,
-                                    "response": {"error": "Interrupted before a confirmed tool result; outcome unknown"},
-                                })
-                        from backend.runs.recovery import recovery_state
-                        classification, recovery_receipts = await recovery_state(
-                            database, getattr(provider, "services", None), agent_id, run_id,
-                            receipt_baseline=receipt_baseline,
-                            capability_invocations=capability_invocations,
-                        )
-                        if not exhausted and classification == "read_only" and _network_retry == 0:
-                            auto_retry = True
-                            yield AgentEvent(agent_id, run_id, AgentEventType.PROGRESS, {
-                                "kind": "model_stream_retry", "role": "agent",
-                                "model_request": waiting["model_request"],
-                                "text": "Agent model connection interrupted; no mutating capability was dispatched. Restarting once from retained context.",
-                            })
-                        else:
-                            yield AgentEvent(agent_id, run_id, AgentEventType.PROGRESS, {
-                                "kind": "model_stream_interrupted", "role": "agent",
-                                "model_request": waiting["model_request"],
-                                "completed_tool_count": completed_tool_count,
-                                "recovery_classification": classification,
-                                "recovery_receipts": recovery_receipts,
-                                "text": "Agent model connection interrupted. Inspect completed actions before continuing.",
-                            })
-                            if exhausted:
-                                raise
-                            raise AgentRuntimeError(
-                                "Model stream disconnected after a partial response. Earlier tools may have changed resources; inspect current state before continuing."
-                            ) from exc
-                    else:
+            message = self._adk.types.Content(role="user", parts=[self._adk.types.Part.from_text(text=prompt.strip())])
+            address = self._adk_sessions.address(agent_id, session_id)
+            execution = AdkRunStream(trace, agent_id, run_id, managed={"agent": managed} if managed else None,
+                                     message_ids=True)
+            try:
+                async with aclosing(execution.run(self._adk, agent, self._sessions, address, message)) as events:
+                    async for event in events:
+                        yield event
+            except Exception as exc:
+                recovery = await execution.interrupted(exc, invocation)
+                if recovery is None:
+                    raise
+                retry, exhausted, notices = recovery
+                for event in notices:
+                    yield event
+                if not retry:
+                    if exhausted:
                         raise
-
-            if auto_retry:
-                session_args = dict(app_name=self._app_name,
-                                    user_id=self._user_id(agent_id), session_id=session_id)
-                previous = await self._sessions.get_session(**session_args)
-                await self._sessions.delete_session(**session_args)
-                await self._sessions.create_session(**session_args,
-                                                    state=previous.state if previous else {})
+                    raise AgentRuntimeError(
+                        "Model stream disconnected after a partial response. Earlier tools may have changed resources; inspect current state before continuing."
+                    ) from exc
+                await self._adk_sessions.restart(self._sessions, agent_id, session_id)
                 async with aclosing(self._execute(config, context, runtime_input, _network_retry=1)) as events:
                     async for event in events:
                         yield event
                 return
 
-            if not final_response_seen:
+            if not execution.final_seen:
                 raise AgentRuntimeError(trace.missing_final_error())
-
-            yield AgentEvent(
-                agent_id,
-                run_id,
-                AgentEventType.COMPLETED,
-                {"text": final_text},
-                run_status=RunStatus.SUCCEEDED,
-            )
+            yield AgentEvent(agent_id, run_id, AgentEventType.COMPLETED,
+                             {"text": execution.final_text}, run_status=RunStatus.SUCCEEDED)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -438,51 +273,6 @@ class GoogleAdkAgentRuntime(RuntimeProvider):
                 from backend.security.redaction import redact
                 error_message = redact(error_message, [run_secret])
             raise RuntimeError(error_message) from None
-
-    async def _translate_event(
-        self, record: AgentRecord, run_id: str, event: Any
-    ) -> AsyncIterator[AgentEvent]:
-        content = getattr(event, "content", None)
-        parts = getattr(content, "parts", None) or []
-        for index, part in enumerate(parts):
-            function_call = getattr(part, "function_call", None)
-            if function_call is not None:
-                yield AgentEvent(
-                    record.config.agent_id,
-                    run_id,
-                    AgentEventType.TOOL_STARTED,
-                    {
-                        "name": function_call.name,
-                        "call_id": getattr(function_call, "id", None),
-                        "arguments": _json_safe(getattr(function_call, "args", {})),
-                    },
-                )
-            function_response = getattr(part, "function_response", None)
-            if function_response is not None:
-                yield AgentEvent(
-                    record.config.agent_id,
-                    run_id,
-                    AgentEventType.TOOL_COMPLETED,
-                    {
-                        "name": function_response.name,
-                        "call_id": getattr(function_response, "id", None),
-                        "response": _json_safe(
-                            getattr(function_response, "response", {})
-                        ),
-                    },
-                )
-            # ADK marks model reasoning parts.  Never forward them to runtime
-            # events even when they carry text.
-            text = getattr(part, "text", None)
-            if text and not bool(getattr(part, "thought", False)):
-                is_final = bool(event.is_final_response())
-                yield AgentEvent(
-                    record.config.agent_id,
-                    run_id,
-                    AgentEventType.MESSAGE,
-                    {"text": text, "final": is_final,
-                     **({'provider_message_id': f'{event.id}:{index}'} if getattr(event, 'id', None) else {})},
-                )
 
     async def stop(self, run_id: str) -> None:
         del run_id
@@ -502,25 +292,10 @@ class GoogleAdkAgentRuntime(RuntimeProvider):
     ) -> str:
         if not context_id:
             return record.session_id
-        key = (record.config.agent_id, context_id)
-        async with self._records_lock:
-            existing = self._context_sessions.get(key)
-            if existing is not None:
-                return existing
-            session = await self._sessions.create_session(
-                app_name=self._app_name,
-                user_id=self._user_id(record.config.agent_id),
-                session_id=self._session_id(record.config.agent_id, context_id),
-            )
-            self._context_sessions[key] = session.id
-            return session.id
+        return await self._adk_sessions.get(self._sessions, record.config.agent_id, context_id)
 
     def _context_budget(self, configured_model: str, resolved_model: str) -> ContextBudget:
-        limits = self.model_connections.context_limits(configured_model) if self.model_connections else None
-        if limits is not None:
-            window, output = limits
-            return ContextBudget.for_catalog(window, output)
-        return ContextBudget.for_model(resolved_model)
+        return adk_context_budget(self.model_connections, configured_model, resolved_model)
 
     def _adk_model(self, configured_model: str) -> Any:
         """Return a configured LiteLlm object only when ADK selects that adapter."""
@@ -533,24 +308,7 @@ class GoogleAdkAgentRuntime(RuntimeProvider):
         if configured_model.startswith(MODEL_REF_PREFIX):
             if self.model_connections is None:
                 raise AgentStateError("Model connections are not configured on this runtime")
-            adapter, model_id, base_url, api_key = self.model_connections.resolve(configured_model)
-            if adapter == "typesafe":
-                from .typesafe import TypeSafeModel
-                return TypeSafeModel(model=model_id, base_url=base_url, api_key=api_key or "")
-            from google.adk.models.lite_llm import LiteLlm
-            if adapter == "legacy":
-                from google.adk.models import LLMRegistry
-                if not isinstance(LLMRegistry.new_llm(model_id), LiteLlm):
-                    return model_id
-            else:
-                model_id = model_id if model_id.startswith(adapter + "/") else adapter + "/" + model_id
-            options = {}
-            if base_url:
-                options["api_base"] = base_url
-            if api_key:
-                options["api_key"] = api_key
-            from .resilient_litellm import ResilientLiteLlm
-            return ResilientLiteLlm(model_id, **options)
+            return adk_connection_model(self.model_connections.resolve_runtime(configured_model), allow_typesafe=True)
 
         from google.adk.models import LLMRegistry
         from google.adk.models.lite_llm import LiteLlm
@@ -578,23 +336,6 @@ class GoogleAdkAgentRuntime(RuntimeProvider):
     def _session_id(cls, agent_id: str, context_id: str | None = None) -> str:
         scope = agent_id if context_id is None else f"{agent_id}:{context_id}"
         return f"agent-session-{cls._digest(scope)}"
-
-
-def _json_safe(value: Any, *, max_length: int = 8192) -> Any:
-    """Keep operational event payloads serializable and reasonably bounded."""
-
-    if value is None or isinstance(value, (bool, int, float)):
-        return value
-    if isinstance(value, str):
-        return value[:max_length]
-    if isinstance(value, Mapping):
-        return {
-            str(key)[:128]: _json_safe(item, max_length=max_length)
-            for key, item in list(value.items())[:100]
-        }
-    if isinstance(value, (list, tuple)):
-        return [_json_safe(item, max_length=max_length) for item in value[:100]]
-    return repr(value)[:max_length]
 
 
 def _runtime_error_message(error: BaseException) -> str:
