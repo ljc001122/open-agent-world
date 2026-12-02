@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import hashlib
 from copy import deepcopy
 from collections.abc import Mapping
@@ -38,7 +39,8 @@ PLAN_RESULT_SCHEMA = {"type": "object", "properties": {
             "checks": {"type": "array", "minItems": 1, "maxItems": 12,
                        "items": {"type": "string", "maxLength": 400}},
             "experiment": {"type": "object", "properties": {
-                "scope": {"type": "string", "enum": list(EXPERIMENT_SCOPES.values())},
+                "scope": {"type": "string", "enum": list(EXPERIMENT_SCOPES.values()),
+                    "description": "Optional: derived from stage (probe=input_measurement, build=candidate_work)."},
                 "objective": OBJECTIVE_SCHEMA,
                 "expected_output": {"type": "string", "minLength": 1, "maxLength": 300},
                 # Constrained tool decoders may not support uniqueItems.
@@ -52,7 +54,7 @@ PLAN_RESULT_SCHEMA = {"type": "object", "properties": {
                     "description": "Assessed HOST execution evidence IDs, e.g. execution:2. Reference measured prerequisites instead of rederiving them."},
                 **{key: {"type": "string", "maxLength": 300} for key in
                    ("artifact", "question", "method", "stop_condition")}},
-                "required": ["scope", "artifact", "question", "method", "stop_condition"]}},
+                "required": ["artifact", "question", "method", "stop_condition"]}},
         "required": ["id", "goal", "checks"]}}}, "required": ["status"]}
 PLAN_RESULT_SCHEMA["properties"]["stages"]["items"]["properties"]["experiment"]["properties"]["artifact"]["description"] = (
     "ONE literal workspace-relative Python script path, such as measurements/next step.py. "
@@ -60,7 +62,9 @@ PLAN_RESULT_SCHEMA["properties"]["stages"]["items"]["properties"]["experiment"][
     "Put reuse instructions in method and retained data paths in input_paths; do not combine filenames or annotations here.")
 _stage_properties = PLAN_RESULT_SCHEMA["properties"]["stages"]["items"]["properties"]
 _stage_properties["checks"]["description"] = (
-    "Acceptance derived from the original user request. Keep optional method diagnostics in method_checks; do not add guessed thresholds as user requirements.")
+    "Use short verbatim clauses for explicit scientific requirements in build/probe checks so the host can track them across revisions. Keep optional method diagnostics in method_checks; do not add guessed thresholds as user requirements.")
+_stage_properties["expected_pbc"] = {"type": "string", "pattern": "^[TF*]{3}$",
+    "description": "Build only, when the original request specifies periodic boundary conditions. T/F/* per cell vector (unspecified=*)."}
 _stage_properties["method_checks"] = {**deepcopy(_stage_properties["checks"]), "minItems": 0,
     "description": "Optional Planner-selected method/checker diagnostics, distinct from user acceptance. These do not create requirement IDs."}
 _stage_properties["experiment"]["description"] = (
@@ -91,7 +95,7 @@ _prose_guidance(PLAN_RESULT_SCHEMA)
 EXPERIMENT_SCHEMA = deepcopy(PLAN_RESULT_SCHEMA["properties"]["stages"]["items"]["properties"]["experiment"])
 for _field in ("objective",):
     EXPERIMENT_SCHEMA["properties"].pop(_field)
-EXPERIMENT_SCHEMA["required"] = ["scope", "artifact", "question", "method", "expected_output", "stop_condition"]
+EXPERIMENT_SCHEMA["required"] = ["artifact", "question", "method", "expected_output", "stop_condition"]
 EXPERIMENT_SCHEMA["additionalProperties"] = False
 SUBTASK_RESULT_FIELDS = frozenset({"status", "next_experiment", "command_id", "plan_revision", "subtask_id"})
 
@@ -181,7 +185,25 @@ def validate_plan(value):
     stages = value.get("stages")
     stage_ids = tuple(item.get("id") if isinstance(item, Mapping) else None for item in stages) if isinstance(stages, list) else ()
     if stage_ids not in (STAGES, STAGES[1:]):
-        issue("result.stages", "Supply build, deliver; prepend probe only for an input unknown that prevents construction.")
+        if isinstance(stages, list):
+            for index, row in enumerate(stages):
+                if not isinstance(row, Mapping) or row.get("id") not in STAGES:
+                    issue(f"result.stages[{index}].id", "Supply the stage id field as probe, build or deliver; keep the submitted source unchanged.",
+                          actual=row.get("id") if isinstance(row, Mapping) else row, allowed=list(STAGES))
+        issue("result.stages", "Supply ordered build, deliver; prepend probe only for a missing input. Each stage occurs once; merge repeated stage work into that stage or next_experiment, preserving all checks. Correct only these plan fields and retain the submitted source.",
+              actual_stage_ids=list(stage_ids), missing_stage_ids=[key for key in ("build", "deliver") if key not in stage_ids],
+              duplicate_stage_ids=[key for index, key in enumerate(stage_ids) if stage_ids.count(key) > 1 and key not in stage_ids[:index]],
+              expected_orders=[list(STAGES[1:]), list(STAGES)])
+        # Collect independent structural errors even when stage order is wrong.
+        if isinstance(stages, list):
+            from jsonschema import Draft202012Validator
+            schema = PLAN_RESULT_SCHEMA["properties"]["stages"]["items"]
+            for index, row in enumerate(stages):
+                for failure in Draft202012Validator(schema).iter_errors(row):
+                    if list(failure.path) == ["id"]:
+                        continue
+                    path = "".join(f"[{part}]" if isinstance(part, int) else "." + part for part in failure.path)
+                    issue(f"result.stages[{index}]" + path, failure.message)
         return None, issues
     checked = []
     for index, (expected, item) in enumerate(zip(stage_ids, stages)):
@@ -201,6 +223,12 @@ def validate_plan(value):
             for position, check in enumerate(checks):
                 text(check, f"{field}.checks[{position}]", PLAN_LIMITS["check_chars"])
         stage = {"id": expected, "goal": item.get("goal"), "checks": checks}
+        if "expected_pbc" in item and item["expected_pbc"] is not None and not (isinstance(item["expected_pbc"], str) and not item["expected_pbc"].strip()):
+            mask = item["expected_pbc"]
+            if expected != "build" or not isinstance(mask, str) or len(mask) != 3 or any(c not in "TF*" for c in mask):
+                issue(field + ".expected_pbc", "Use three cell-axis flags T/F/* on build only, or omit.")
+            else:
+                stage["expected_pbc"] = mask
         if "method_checks" in item:
             diagnostics = item["method_checks"]
             if not isinstance(diagnostics, list) or len(diagnostics) > PLAN_LIMITS["checks_per_stage"]:
@@ -220,12 +248,13 @@ def validate_plan(value):
                         if not script_target(action[key]):
                             issue(field + ".experiment.artifact", "Name ONE literal workspace-relative .py script. "
                                   "Put reused files in input_paths/method; do not combine filenames or annotations.")
-                if action.get("scope") != EXPERIMENT_SCOPES[expected]:
+                if "scope" in action and action["scope"] != EXPERIMENT_SCOPES[expected]:
                     issue(field + ".experiment.scope", f"Use '{EXPERIMENT_SCOPES[expected]}'. " +
                           ("Measure one primitive input; move fitting, matching and candidate search into build."
                            if expected == "probe" else "Use the measured inputs for candidate construction or analysis."))
                 stage["experiment"] = {key: action.get(key) for key in
-                                       ("scope", "artifact", "question", "method", "stop_condition")}
+                                       ("artifact", "question", "method", "stop_condition")}
+                stage["experiment"]["scope"] = action.get("scope", EXPERIMENT_SCOPES[expected])
                 if "expected_output" in action:
                     if text(action["expected_output"], field + ".experiment.expected_output", 300):
                         stage["experiment"]["expected_output"] = action["expected_output"]
@@ -275,18 +304,38 @@ def plan(value):
     return validate_plan(value)[0]
 
 
+REQUIREMENT_UPDATES_SCHEMA = {"type": "array", "minItems": 1, "items": {
+    "type": "object", "properties": {"statement": {"type": "string", "minLength": 1},
+        "classification": {"type": "string", "enum": ["unmet", "limitation", "derived_check_error", "pending_document_readback"]},
+        "reason": {"type": "string", "minLength": 1}},
+    "required": ["statement", "classification", "reason"], "additionalProperties": False}}
+
+
 class ModellingWorkflow:
     def __init__(self, request: str, *, direct=False):
         # Typed panel operations already have bounded implementation paths.
         # Unknown free-form modelling is not classified by language keywords.
-        self.required = not direct and parse_operation_request(request) is None
+        typed_request = parse_operation_request(request) if not direct else None
+        self.required = not direct and typed_request is None
+        self.task_board_requested = bool(typed_request and typed_request.track_on_task_board)
         self.direct = direct
+        self.routed_operation = None
         self.plan = None
+        self.original_request = request
+        self.quoted_requirements = {}
+        self.expected_pbc = None
+        self.plan_source = None
+        self.task_board_used = False
+        self.builder_closed = False
+        self._initial_closeout_feedback_sent = False
+        self._planner_purposes = set()
         self.delivery = "document"
         self.active = False
         self.index = 0
         self.anchor = 0
         self.checkpoints = []
+        self.checkpoint_history = []
+        self._last_delivery_noop = None
         self.blocked = None
         self.routing_recoveries = 0
         self.planner_dispatches = 0
@@ -377,6 +426,95 @@ class ModellingWorkflow:
             self.pending_experiment["stripped_evidence_refs"] = stripped
         self.pending_experiment.setdefault("expected_output", prepared.get("question", ""))
 
+    def commit_plan(self, parsed, *, source, evidence):
+        reviewed = self.review_request is not None
+        self.plan = parsed["stages"]
+        for row in self.requirements():
+            if row["stage"] in EXPERIMENT_SCOPES and row["check"] in self.original_request:
+                self.quoted_requirements[row["id"]] = row["check"]
+        build = next(stage for stage in self.plan if stage["id"] == "build")
+        if self.expected_pbc is None and build.get("expected_pbc") != "***":
+            self.expected_pbc = build.get("expected_pbc")
+        self.plan_source = source
+        self.delivery = parsed["delivery"]
+        self.assumptions = parsed.get("assumptions", [])
+        self.plan_revision += 1
+        self._progress.clear()
+        self._covered_checks.clear()
+        self._observed_checks.clear()
+        self._failed_experiments = 0
+        self._diagnostic_experiments = 0
+        self._invalid_candidates = 0
+        self.host_signal = None
+        self.review_request = None
+        self.plan_rejections = 0
+        self.repeated_plan_rejections = 0
+        self._plan_rejection_fingerprint = None
+        if self.current in EXPERIMENT_SCOPES:
+            self.schedule_experiment(self.plan[self.index]["experiment"],
+                origin="planner_review" if reviewed else "stage", evidence=evidence)
+
+    def initial_builder_plan(self, value, script_path, evidence):
+        if not self.required or self.plan is not None or self.blocked:
+            return self.error("initial_plan_unavailable", "Use the committed workflow or its reported blocker. Omit initial_plan.")
+        parsed, issues = validate_plan({"status": "planned", **value} if isinstance(value, Mapping) else value)
+        if parsed is None:
+            return {**self.error("plan_required", "Correct the listed initial_plan fields before running the script."),
+                    "issues": issues}
+        experiment = parsed["stages"][0]["experiment"]
+        if experiment["artifact"] != script_path:
+            return self.error("plan_target", "Match initial_plan's first experiment artifact to this script_path.")
+        try:
+            self.preflight(parsed["delivery"])
+        except AgentRuntimeError as exc:
+            return self.error("workflow_blocked", str(exc))
+        self.commit_plan(parsed, source="builder", evidence=evidence)
+        self.active = True
+        evidence.notice("structure_builder", "Builder plan accepted with its first action",
+                        workflow_event="modelling_plan", stage="planned", plan_revision=self.plan_revision)
+        return None
+
+    def action_has_saved_source(self, evidence):
+        pending = self.pending_experiment
+        if pending is None:
+            return False
+        target = pending["artifact"]
+        return (any(item.path == target for item in evidence.scripts.values())
+                or any(item.get("path", item.get("script_path")) == target
+                       for item in (evidence.continuation or {}).get("scripts", [])))
+
+    def input_repair_pending(self, evidence, sandbox=""):
+        """A saved consumer may need a separate producer before it can execute."""
+        pending = self.pending_experiment or {}
+        paths = pending.get("input_paths", [])
+        if not paths:
+            return False
+        boxes = {sandbox} if sandbox else {box for box, path in evidence.scripts
+                                          if path == pending.get("artifact")}
+        # Without a selected Sandbox, do not classify a usable receipt in one
+        # workspace as missing merely because a second Sandbox is connected.
+        return all(any(evidence.input_receipt(box, path) is None for path in paths) for box in boxes) if boxes else any(
+            not any(evidence.input_receipt(box, path) is not None for box in {key[0] for key in evidence.scripts} | {key[0] for key in evidence.artifact_handoffs}) for path in paths)
+
+    def can_refine(self, evidence, sandbox=""):
+        return self.pending_experiment is not None and (
+            not self.action_has_saved_source(evidence) or self.input_repair_pending(evidence, sandbox))
+
+    @property
+    def requires_plan_result(self):
+        return self.required and (self.plan is None or self.review_request is not None)
+
+    def planner_purpose(self):
+        if self.task_board_used and (self.current == "complete" or self.builder_closed):
+            return ("task_board_closeout",)
+        if self.blocked:
+            return None
+        if self.review_request is not None:
+            return ("review", self.review_request["execution_sequence"])
+        if self.plan is None and (self.required or self.task_board_requested):
+            return ("initial",)
+        return None
+
     def record_plan_rejection(self):
         # Count recurrence of one unresolved protocol issue, not all repairs.
         # Different payload lengths/JSON positions are not a resolved issue.
@@ -409,12 +547,14 @@ class ModellingWorkflow:
         merged = {"status": value.get("status"), "delivery": value.get("delivery", self.delivery),
                   "assumptions": deepcopy(value.get("assumptions", self.assumptions)), "stages": deepcopy(self.plan)}
         for change in stages:
-            if (set(change) - {"id", "goal", "checks", "method_checks", "experiment"} or
+            if (set(change) - {"id", "goal", "checks", "method_checks", "experiment", "expected_pbc"} or
                     isinstance(change.get("experiment"), Mapping) and set(change["experiment"]) -
                     set(PLAN_RESULT_SCHEMA["properties"]["stages"]["items"]["properties"]["experiment"]["properties"])):
                 return None, [{"field": "result.stages", "message": "Use declared stage/experiment fields; omitted fields retain host values."}]
             stage = merged["stages"][self.stage_ids.index(change["id"])]
             fields = dict(change)
+            if fields.get("expected_pbc") in (None, ""):
+                fields.pop("expected_pbc", None)
             if isinstance(fields.get("experiment"), Mapping):
                 fields["experiment"] = {**stage.get("experiment", {}), **fields["experiment"]}
             stage.update(deepcopy(fields))
@@ -430,8 +570,10 @@ class ModellingWorkflow:
                                            row=r) is None]
         return {"completed_subtasks": list(done.values()), "execution_refs": refs}
 
-    def action_schema(self, schema, evidence):
+    def action_schema(self, schema, evidence, *, multi_stage=False):
         schema = deepcopy(schema)
+        if not multi_stage and self.current in EXPERIMENT_SCOPES:
+            schema["properties"]["scope"]["enum"] = [EXPERIMENT_SCOPES[self.current]]
         if evidence is not None:
             registry = self.dependency_registry(evidence)
             for key, values in (("depends_on", [r["id"] for r in registry["completed_subtasks"]]),
@@ -462,7 +604,7 @@ class ModellingWorkflow:
             return None, rejected
         return action, None
 
-    def validate_dependencies(self, action, evidence, sandbox, *, assessing=None):
+    def validate_dependencies(self, action, evidence, sandbox, *, assessing=None, input_paths=None):
         """Reuse OAW's task graph and host-assessed execution facts."""
         from types import SimpleNamespace
         from open_agent_world.task_graph import validate_task_graph
@@ -476,19 +618,17 @@ class ModellingWorkflow:
         except ValueError as exc:
             return self.error("subtask_dependencies", str(exc))
         refs = set(action.get("evidence_refs", []))
-        missing = [path for path in action.get("input_paths", [])
-                   if (sandbox, path) not in evidence.artifact_handoffs]
+        paths = action.get("input_paths", []) if input_paths is None else input_paths
+        missing = [path for path in paths
+                   if evidence.input_receipt(sandbox, path) is None]
         if missing:
-            return self.error("subtask_inputs",
-                "These planned input_paths have no HOST artifact receipts: " + ", ".join(missing) +
-                ". Fix by exactly ONE route: (1) collect the existing native Skill operation's completed "
-                "JSON output receipt, or make the producer report its saved files with emit_measurements/artifact; "
-                "(2) finish_task status=needs_plan_review to revise the plan so this subtask does not "
-                "consume them; (3) if an input is unrelated, correct next_experiment.input_paths. "
-                "Inspecting files cannot create a receipt.")
-        refs.update(f"execution:{evidence.artifact_handoffs[(sandbox, path)]['execution_sequence']}"
-                    for path in action.get("input_paths", [])
-                    if type(evidence.artifact_handoffs[(sandbox, path)].get("execution_sequence")) is int)
+            rejected = self.error("subtask_inputs",
+                "These planned input_paths have no HOST artifact receipts: " + ", ".join(missing))
+            rejected["error"].update(evidence.artifact_input_feedback(sandbox, missing))
+            return rejected
+        refs.update(f"execution:{receipt['execution_sequence']}"
+                    for path in paths
+                    if (receipt := evidence.input_receipt(sandbox, path)) and type(receipt.get("execution_sequence")) is int)
         for ref in refs:
             row = None
             # An observe+next action is one atomic proposal. Its current native
@@ -572,9 +712,79 @@ class ModellingWorkflow:
                  "stage": stage["id"], "check": check, "source": "planner_acceptance_interpretation"}
                 for stage in self.plan or [] for check in stage["checks"]]
 
-    def requirement_coverage(self, evidence, *, execution=None):
-        item = execution if execution is not None else evidence.latest_experiment()
-        measured = evidence.measurement_reports.get(item.execution_sequence, {}) if item else {}
+    @staticmethod
+    def pbc_evidence(mask, actual):
+        if not isinstance(actual, list) or len(actual) != 3 or any(type(flag) is not bool for flag in actual):
+            return {"expected": mask, "actual": None, "status": "unknown"}
+        matches = all(c == "*" or (c == "T") == flag for c, flag in zip(mask, actual))
+        return {"expected": mask, "actual": actual, "status": "passed" if matches else "failed"}
+
+    def scientific_acceptance(self, *, delivery_confirmed=False, refresh=False):
+        """Summarize source-backed claims separately from successful file delivery."""
+        if not refresh and self.checkpoints and self.checkpoints[-1].get("stage") == "deliver":
+            final = self.checkpoints[-1].get("scientific_acceptance")
+            if final:
+                return deepcopy(final)
+        build = next((c for c in self.checkpoints if c["stage"] == "build"), {})
+        original_unmet = build.get("unmet_original_requirements", [])
+        annotations = build.get("requirement_annotations", {})
+        unmet = [statement for statement in original_unmet
+            if annotations.get(statement, {}).get("classification", "unmet") == "unmet"
+            or annotations.get(statement, {}).get("classification") == "pending_document_readback" and not delivery_confirmed]
+
+        rows = {}
+        for checkpoint in self.checkpoints:
+            for row in checkpoint.get("candidate_requirement_evidence", checkpoint.get("requirement_evidence", [])):
+                rows[row["id"]] = row["status"]
+        plan_checks = [{"id": row["id"], "check": row["check"],
+                        "status": rows.get(row["id"], "unknown"),
+                        "original_clause": self.quoted_requirements.get(row["id"]),
+                        "mapping": "verbatim" if row["id"] in self.quoted_requirements else "unmapped"}
+                       for row in self.requirements() if row["stage"] in EXPERIMENT_SCOPES]
+        mapping = {"plan_checks": plan_checks, "requirement_mapping":
+                   "partial" if any(row["mapping"] == "unmapped" for row in plan_checks) else
+                   "mapped" if plan_checks else "unregistered"}
+        if not self.quoted_requirements and not self.expected_pbc and not unmet and not annotations and not build.get("method_limitations") and not build.get("deferred_requirements"):
+            return {"status": "unregistered", "requirements": [], **mapping,
+                    "scope": "registered_requirements_only",
+                    "summary": ("计划检查已列出，尚未映射原题条款 / Plan checks available; original clauses unmapped"
+                                if plan_checks else "原题验收条款尚未登记 / Original requirements not registered")}
+        requirements = [{"id": key, "quote": quote, "status": rows.get(key, "unknown")}
+                        for key, quote in self.quoted_requirements.items()]
+        result = {"requirements": requirements, "scope": "registered_requirements_only", **mapping}
+        if annotations:
+            result["requirement_annotations"] = deepcopy(annotations)
+            result["annotation_scope"] = "Explicit model classification; original declarations retained, scientific check verdicts unchanged."
+        for field in ("method_limitations", "deferred_requirements"):
+            if build.get(field):
+                result[field] = deepcopy(build[field])
+        if unmet:
+            result["unmet_original_requirements"] = list(unmet)
+        partial = bool(unmet) or any(row["status"] != "reported_pass" for row in requirements)
+        if self.expected_pbc:
+            result["pbc"] = self.pbc_evidence(self.expected_pbc, build.get("measured_pbc"))
+            partial |= result["pbc"]["status"] != "passed"
+        result["status"] = "partial" if partial else "covered"
+        if not partial:
+            result["summary"] = "已登记条款均有通过回执 / Registered requirements have passing receipts"
+        if partial:
+            missing = [row["quote"] for row in requirements if row["status"] != "reported_pass"]
+            missing.extend(clause for clause in unmet if clause not in missing)
+            if self.expected_pbc and result["pbc"]["status"] != "passed":
+                actual = result["pbc"]["actual"]
+                flags = "".join("T" if flag else "F" for flag in actual) if actual is not None else "?"
+                missing.append(f"PBC {self.expected_pbc} → {flags}")
+            result["summary"] = "部分完成 / Partial completion · " + " · ".join(missing)
+        if not partial and not self.quoted_requirements and not self.expected_pbc:
+            result["status"] = "unregistered"
+            result["summary"] = "Original requirement acceptance remains unregistered; classification is not scientific evidence."
+        return result
+
+    def requirement_coverage(self, evidence, *, execution=None, sequence=None):
+        if sequence is None:
+            item = execution if execution is not None else evidence.latest_experiment()
+            sequence = item.execution_sequence if item else None
+        measured = evidence.measurement_reports.get(sequence, {})
         rows = []
         completed = {row["id"]: row for checkpoint in self.checkpoints
                      for row in checkpoint.get("requirement_evidence", [])}
@@ -592,7 +802,7 @@ class ModellingWorkflow:
                       if measured.get("coverage", {}).get(region, 0) == 0]
             rows.append({"id": requirement["id"], "stage": requirement["stage"],
                 "status": "reported_fail" if failed else "reported_pass" if checks else "unknown",
-                "execution_sequence": item.execution_sequence if checks else None,
+                "execution_sequence": sequence if checks else None,
                 "checks": [c["name"] for c in checks],
                 **({"evidence_issues": issues} if issues else {})})
         return rows
@@ -601,6 +811,16 @@ class ModellingWorkflow:
         item = evidence.latest_experiment()
         return [issue for issue in evidence.measurement_issues.get(item.execution_sequence, [])
                 if issue["code"] == "measurement_contract"] if item else []
+
+    def is_protocol_repair(self, evidence, sandbox, path):
+        """Find a Run-owned producer with a still-invalid latest measurement envelope."""
+        rows = [(seq,r) for seq,r in evidence.execution_receipts.items()
+                if r.get("sandbox") == sandbox and r.get("script_path") == path
+                and r.get("plan_revision") == self.plan_revision and r.get("stage") == self.current]
+        if not rows or (sandbox, path) not in evidence.scripts:
+            return False
+        sequence, _ = max(rows)
+        return any(i.get("code") == "measurement_contract" for i in evidence.measurement_issues.get(sequence, []))
 
     def probe_ready(self, evidence):
         """Report passing input evidence without making a model stage decision.
@@ -739,24 +959,25 @@ class ModellingWorkflow:
         observation = evidence.experiment_observations.get(item.execution_sequence, {})
         if observation.get("outcome") in {"blocked", "needs_plan_review"}:
             return None
-        if item.exit_code != 0 or self.protocol_issues(evidence):
+        if self.protocol_issues(evidence):
             return {"sandbox": item.sandbox, "script_path": item.path,
                     "execution_sequence": item.execution_sequence,
-                    "next_action": "Read the actual error/source and patch one cause. Keep the scientific method; first obtain a successful diagnostic/round-trip. An explicit rewrite can replace the saved source when needed."}
+                    "next_action": f"Repair measurement protocol in {item.sandbox}/{item.path}: read the listed measurement fields, then patch or explicitly rewrite this producer. Ordinary execution failures may use a separate diagnostic script; unknown native work must be collected first."}
         return None
 
     def configure_tools(self, names):
         self.tool_names = frozenset(names)
 
-    def preflight(self):
+    def preflight(self, delivery=None):
         if self.tool_names is None:  # Pure receipt/unit-test callers have no graph snapshot.
             return
         required = {"write_sandbox_text_file", "execute_command"}
-        if self.delivery != "report":
+        delivery = delivery or self.delivery
+        if delivery != "report":
             required.add("run_skill_script")
             if not {"read_skill", "read_skills"} & self.tool_names:
                 required.add("read_skill")
-        if self.delivery == "document":
+        if delivery == "document":
             required.update({"import_atom_structure_file", "inspect_atom_structure"})
         self.missing_tools = sorted(required - self.tool_names)
         if self.missing_tools:
@@ -764,7 +985,7 @@ class ModellingWorkflow:
             raise AgentRuntimeError("AtomSculptor capability preflight blocked: " + self.blocked +
                 ". Connect the Agent to a writable/executable Sandbox, the structure_inspect Skill "
                 "(Read + Run, paired with that Sandbox), and the requested Atom Structure "
-                "(Inspect + Modify), as applicable. No Builder task was dispatched; authorization was not bypassed.")
+                "(Inspect + Modify), as applicable. No modelling command was dispatched.")
 
     @property
     def stage_ids(self):
@@ -772,17 +993,20 @@ class ModellingWorkflow:
 
     @property
     def current(self):
-        return self.stage_ids[self.index] if self.index < len(self.stage_ids) else "complete"
+        return "unplanned" if self.plan is None else self.stage_ids[self.index] if self.index < len(self.stage_ids) else "complete"
 
     def snapshot(self, *, execution_focus=False):
         view = {"required": self.required, "active": self.active,
-                "plan_source": None if self.direct else "planner",
+                "plan_source": self.plan_source,
+                **({"quoted_requirements": dict(self.quoted_requirements)} if self.quoted_requirements else {}),
+                **({"expected_pbc": self.expected_pbc} if self.expected_pbc else {}),
                 "plan": self.plan, "current_stage": self.current,
                 "delivery": self.delivery, "checkpoints": self.checkpoints, "blocked": self.blocked,
+                "checkpoint_history": self.checkpoint_history,
                 "routing_recoveries": self.routing_recoveries, "planner_dispatches": self.planner_dispatches,
                 "builder_delegation": "blocked" if self.blocked else
                     "awaiting_plan_review" if self.review_request is not None else
-                    "available" if not self.required or self.plan is not None else "awaiting_planner",
+                    "available",
                 "missing_tools": self.missing_tools, "plan_limits": PLAN_LIMITS,
                 "plan_rejections": self.plan_rejections, "plan_issues": self.plan_issues,
                 "repeated_plan_rejections": self.repeated_plan_rejections,
@@ -795,10 +1019,12 @@ class ModellingWorkflow:
             # whole future algorithm to each Builder model request. Full plan
             # remains in native logs and the Planner/coordinator context.
             view["plan"] = [self.plan[self.index]] if self.plan and self.index < len(self.plan) else []
-            view["remaining_stages"] = list(self.stage_ids[self.index:])
+            view["remaining_stages"] = list(self.stage_ids[self.index:]) if self.plan else []
             view["acceptance_checks"] = {item["id"]: item["checks"] for item in self.plan or []}
             # Full history belongs to native records / the stable frame.
             view.pop("review_history", None)
+            view["checkpoint_history"] = [{"reason": row["reason"], "previous_stage": row["previous_stage"]}
+                                          for row in self.checkpoint_history]
             view["checkpoints"] = [{k: v for k,v in row.items() if k not in {"observations", "requirement_evidence"}}
                                    for row in self.checkpoints]
         view["host_execution_signal"] = self.host_signal
@@ -812,232 +1038,84 @@ class ModellingWorkflow:
         return view
 
     def prepare_request(self, role, request, evidence=None):
-        if role == "structure_builder" and self.active:
-            for tool in getattr(request.config, "tools", None) or []:
-                for declaration in getattr(tool, "function_declarations", None) or []:
-                    from .execution_steps import STEP_TOOL_MODES, step_tool_schema
-                    if declaration.name in STEP_TOOL_MODES:
-                        declaration.parameters = None
-                        declaration.parameters_json_schema = step_tool_schema(declaration.name)
-                        latest = evidence.latest_experiment() if evidence is not None else None
-                        observation = evidence.experiment_observations.get(latest.execution_sequence) if latest else None
-                        if latest and (observation is None or observation["plan_revision"] != self.plan_revision):
-                            declaration.parameters_json_schema["required"].append("previous_assessment")
-                        if latest is None or observation and observation["plan_revision"] == self.plan_revision:
-                            declaration.parameters_json_schema["properties"].pop("previous_assessment")
-                        else:
-                            assessment = declaration.parameters_json_schema["properties"]["previous_assessment"]
-                            for key in ("command_id", "sandbox", "script_path", "plan_revision"):
-                                assessment["properties"].pop(key)
-                            assessment["properties"]["next_experiment"] = self.action_schema(EXPERIMENT_SCHEMA, evidence)
-                            assessment["description"] = (
-                                "Assess the latest finished execution once. Omit receipt IDs to use host facts.")
-                        from .execution_steps import step_field_defaults, STEP_FIELDS
-                        defaults = step_field_defaults(evidence) if evidence is not None else {}
-                        for key in STEP_FIELDS:
-                            if key in defaults:
-                                declaration.parameters_json_schema["required"].remove(key)
-                            declaration.parameters_json_schema["properties"][key]["description"] = (
-                                "May be omitted for the matching current HOST target: the host inherits its full confirmed field. A different target requires its own value."
-                                if key in defaults else
-                                "Required: no current matching HOST field can be inherited. Supply this value in the tool arguments.")
-                    if declaration.name == "finish_task" and self.current in EXPERIMENT_SCOPES:
-                        declaration.parameters = None
-                        declaration.parameters_json_schema = {"type": "object", "properties": {"result": {
-                            "type": "object", "properties": {
-                                "status": {"type": "string", "enum": ["subtask_complete", "needs_plan_review", "blocked", "failed"]},
-                                "next_experiment": self.action_schema(EXPERIMENT_SCHEMA, evidence),
-                                **{key: {"type": "string"} for key in ("reason", "sandbox", "script_path", "command_id", "subtask_id")},
-                                "plan_revision": {"type": "integer"},
-                                "limitations": {"type": "array", "items": {"type": "string"}}},
-                            "required": ["status"], "description": "subtask_complete requires next_experiment and a valid measured local result; it does NOT complete the workflow. The host fills the local result from native receipts."}},
-                            "required": ["result"], "additionalProperties": False}
-                        result_schema = declaration.parameters_json_schema["properties"]["result"]
-                        result_schema["additionalProperties"] = False
-                        # Keep shared field types flat, then restrict each result
-                        # shape by status, as the native file tool does for edits.
-                        # Local return fields and runtime validation share this set.
-                        result_schema["oneOf"] = [
-                            {"properties": {key: ({"enum": ["subtask_complete"]} if key == "status" else {})
-                                            for key in sorted(SUBTASK_RESULT_FIELDS)},
-                             "required": ["status", "next_experiment"], "additionalProperties": False},
-                            {"properties": {"status": {"enum": ["needs_plan_review"]}}, "required": ["reason"]},
-                            {"properties": {"status": {"enum": ["blocked", "failed"]}}},
-                        ]
-                        if evidence is not None and self.ready_execution(evidence) is not None:
-                            result_schema = declaration.parameters_json_schema["properties"]["result"]
-                            result_schema["properties"]["status"]["enum"].remove("subtask_complete")
-                            result_schema["oneOf"].pop(0)
-                            result_schema["description"] = ("The current assessment is ready. Use advance_modelling_stage "
-                                "to finish this checkpoint after its remaining evidence checks. "
-                                "subtask_complete is only for a measured continue result, not a stage transition.")
-                    if declaration.name == "advance_modelling_stage":
-                        declaration.parameters = None
-                        declaration.parameters_json_schema = {"type": "object", "properties": {
-                            "stage": {"type": "string", "enum": ["observe", "refine", *STAGES, "blocked"],
-                                "description": "refine changes only the unstarted current action using reason and next_experiment; no execution or stage completion is claimed."},
-                            **{key: {"type": "string", **({"description": (
-                                "Optional for stage=observe: the host fills the latest finished execution. "
-                                "Required with stage=probe/build receipts.")} if key in ("sandbox", "script_path") else {})}
-                               for key in ("sandbox", "script_path", "structure_path", "target", "reason")},
-                            **{key: {"type": "string", "maxLength": 12000,
-                                     "description": f"Required for stage=observe; aim for {limit} characters."}
-                               for key, limit in OBSERVATION_LIMITS.items()},
-                            "outcome": {"type": "string", "enum": ["continue", "ready", "needs_plan_review", "blocked"],
-                                "description": "Required for stage=observe; ready does not replace independent validation."}},
-                            "required": ["stage"], "additionalProperties": False,
-                            "oneOf": [
-                                {"properties": {"stage": {"enum": ["refine"]}, "reason": {"minLength": 1}},
-                                 "required": ["reason", "next_experiment"]},
-                                {"properties": {"stage": {"enum": ["observe", *STAGES, "blocked"]}}},
-                            ]}
-                        from .execution_steps import ASSESSMENT_SCHEMA
-                        for key in ("objective", "assumption_invalid", "next_experiment"):
-                            declaration.parameters_json_schema["properties"][key] = deepcopy(ASSESSMENT_SCHEMA["properties"][key])
-                        declaration.parameters_json_schema["properties"]["next_experiment"] = self.action_schema(EXPERIMENT_SCHEMA, evidence)
-                        latest = evidence.latest_experiment() if evidence is not None else None
-                        observation = evidence.experiment_observations.get(latest.execution_sequence) if latest else None
-                        delivery_confirmed = (self.current == "deliver" and evidence is not None and
-                            any(evidence.confirmed.get(t) == revision and t not in evidence.delivery_uncertainty
-                                for t, revision in evidence.imports.items()))
-                        needs_assessment = bool(latest and (observation is None or observation["plan_revision"] != self.plan_revision)
-                                                and not delivery_confirmed)
-                        if needs_assessment:
-                            schema = declaration.parameters_json_schema
-                            schema.pop("oneOf", None)
-                            schema["properties"] = {key: schema["properties"][key] for key in
-                                ("stage", "sandbox", "script_path", "structure_path", "hypothesis", "measurement", "outcome", "next_step", "objective", "assumption_invalid", "next_experiment")}
-                            schema["properties"]["stage"]["enum"] = ["observe"]
-                            schema["required"] = [k for k in schema["properties"] if k not in
-                                {"objective", "assumption_invalid", "sandbox", "script_path", "structure_path", "next_experiment"}]
-                            schema["additionalProperties"] = False
-                            schema["properties"]["structure_path"]["description"] = (
-                                "Optional candidate artifact path when outcome=ready. The host fills a unique "
-                                "current artifact binding; select explicitly when there are multiple outputs.")
-                        elif evidence is not None and (self.ready_execution(evidence) is not None
-                                                       or self.checkpoint_arguments(evidence) is not None):
-                            schema = declaration.parameters_json_schema
-                            schema["properties"] = {key: schema["properties"][key] for key in
-                                ("stage", "sandbox", "script_path", "structure_path", "reason")}
-                            schema["properties"]["stage"]["enum"] = [self.current, "blocked"]
-                            schema["properties"]["stage"]["description"] = (
-                                "Complete the CURRENT stage checkpoint using its existing execution/assessment/validation receipts. "
-                                "This is not the destination stage. Do not resubmit the assessment.")
-                            schema["additionalProperties"] = False
-                        if self.current == "deliver" and not needs_assessment:
-                            schema = declaration.parameters_json_schema
-                            schema["properties"] = {key: schema["properties"][key] for key in ("stage", "target", "reason")}
-                            schema["properties"]["stage"]["enum"] = ["deliver"]
-                            schema["properties"]["target"]["description"] = "The exact Structure target already imported and read back; copy the native document_confirmations target."
-                            schema["required"] = ["stage", "target"] if self.delivery == "document" else ["stage"]
-                            schema["additionalProperties"] = False
-                        schema = declaration.parameters_json_schema
-                        modes = schema["properties"]["stage"]["enum"]
-                        modes[:] = [mode for mode in modes if mode not in STAGES or mode == self.current]
-                        if ("refine" in modes and (self.current not in EXPERIMENT_SCOPES or evidence is not None
-                                and (evidence.scripts or (evidence.continuation or {}).get("scripts")))):
-                            modes.remove("refine")
-                        if "refine" not in modes:
-                            schema.pop("oneOf", None)
-                        meanings = {"observe": "observe records an execution assessment",
-                                    "refine": "refine narrows an unstarted action",
-                                    "blocked": "blocked reports an actual blocker",
-                                    self.current: f"{self.current} COMPLETES the current checkpoint using existing receipts"}
-                        schema["properties"]["stage"]["description"] = (
-                            "; ".join(meanings[mode] for mode in modes) +
-                            ". The stage name is not a destination; delivery tools open after completing build.")
-                    if declaration.name in {"run_delivery_step", "validate_modelling_artifact"}:
-                        from .delivery import validation_schema
-                        field = "validate" if declaration.name == "run_delivery_step" else "checks"
-                        schema = declaration.parameters_json_schema or declaration.parameters
-                        if isinstance(schema, dict):
-                            schema["properties"][field] = validation_schema()
-                        elif schema is not None:
-                            # ADK generated Schema becomes a regular JSON schema
-                            # so explicit acceptance keys/types survive adapters.
-                            declaration.parameters_json_schema = schema.model_dump(mode="json", exclude_none=True)
-                            declaration.parameters_json_schema["properties"][field] = validation_schema()
-                        if field == "validate":
-                            projected = declaration.parameters_json_schema or schema
-                            if isinstance(projected, dict):
-                                projected["properties"].setdefault("output_name", {"type": "string"})["description"] = (
-                                    "Optional workspace-relative output JSON filename, for example candidate.json; "
-                                    "not a display title. It must end in .json. Omit for the converter's default filename.")
-                        if field == "checks":
-                            projected = declaration.parameters_json_schema
-                            if projected:
-                                projected["properties"][field]["description"] = "Explicit independent acceptance parameters; paths are bound by the host."
-                        if declaration.parameters_json_schema is not None:
-                            declaration.parameters = None
-                    if declaration.name == "resume_modelling_step":
-                        from .execution_steps import TARGET_RECOVERY_SCHEMA
-                        declaration.parameters = None
-                        declaration.parameters_json_schema = deepcopy(TARGET_RECOVERY_SCHEMA)
-                        input_check = evidence.steps.pending_input_check() if evidence is not None else None
-                        if input_check and input_check["operation_id"]:
-                            schema = declaration.parameters_json_schema
-                            for key in ("subtask_id", "script_path"):
-                                schema["properties"][key]["enum"] = [input_check[key]]
-                            schema["properties"].pop("corrections", None)
-                        recovery = evidence.steps.target_recovery(evidence) if evidence is not None and not input_check else None
-                        if recovery:
-                            for key in ("subtask_id",):
-                                declaration.parameters_json_schema["properties"][key]["enum"] = [recovery[key]]
-        if role == "planner" and self.required and (self.plan is None or self.review_request is not None):
-            for tool in getattr(request.config, "tools", None) or []:
-                for declaration in getattr(tool, "function_declarations", None) or []:
-                    if declaration.name == "finish_task":
-                        declaration.parameters = None
-                        schema = deepcopy(PLAN_RESULT_SCHEMA)
-                        if self.review_request is not None:
-                            stage = schema["properties"]["stages"]["items"]
-                            stage["required"] = ["id"]
-                            stage["properties"]["id"]["enum"] = list(self.stage_ids[self.index:])
-                            stage["properties"]["experiment"]["required"] = []
-                            stage["properties"]["experiment"] = self.action_schema(stage["properties"]["experiment"], evidence)
-                            schema["properties"]["stages"].update(minItems=1, maxItems=len(self.stage_ids)-self.index,
-                                description="Only changed current/future stages. Omitted fields retain host values; completed stages are supplied by the host.")
-                            schema["properties"]["plan_revision"] = {"type": "integer", "enum": [self.plan_revision]}
-                            schema["required"] = ["status", "plan_revision", "stages"]
-                        declaration.parameters_json_schema = {"type": "object",
-                            "properties": {"result": schema}, "required": ["result"], "additionalProperties": False}
+        from .tool_catalog import canonical_tools
+        config = getattr(request, "config", None)
+        if config is None:
             return
-        if role != "atom_sculptor" or not self.required or (self.plan is not None and self.review_request is None):
-            return
+        config.tools = canonical_tools(role, getattr(config, "tools", None) or [])
+        if role == "structure_builder" and self.routed_operation is not None:
+            from .execution_steps import STEP_TOOL_MODES
+            self.hide_tools(request, set(STEP_TOOL_MODES) | {"advance_modelling_stage", "run_delivery_step",
+                "resume_modelling_step", "read_modelling_source", "validate_modelling_artifact", "reopen_modelling_build"})
+        if role == "atom_sculptor":
+            hidden = set()
+            purpose = self.planner_purpose()
+            if purpose is None or purpose in self._planner_purposes:
+                hidden.add("planner")
+            if self.review_request is not None or self.blocked:
+                hidden.add("structure_builder")
+            self.hide_tools(request, hidden)
+
+    @staticmethod
+    def hide_tools(request, names):
         for tool in getattr(request.config, "tools", None) or []:
-            declarations = getattr(tool, "function_declarations", None)
-            if declarations:
-                tool.function_declarations = [d for d in declarations if d.name not in {
-                    "structure_builder"}]
+            if tool.function_declarations:
+                tool.function_declarations = [d for d in tool.function_declarations if d.name not in names]
         if isinstance(getattr(request, "tools_dict", None), dict):
-            for name in ("structure_builder",):
+            for name in names:
                 request.tools_dict.pop(name, None)
 
     def accept_delegations(self, evidence, role, parts):
+        names = [p.function_call.name for p in parts if getattr(p, "function_call", None)]
+        if role == "structure_builder" and self.required and self.plan is None and "run_modelling_step" in names and len(names) > 1:
+            return self.error("initial_plan_batch", "Submit the initial plan and first script in one run_modelling_step call, on its own.")
         if role != "atom_sculptor" or self.direct:
             return None
-        names = [p.function_call.name for p in parts if getattr(p, "function_call", None)]
-        if self.required and (self.plan is None or self.review_request is not None) and any(n in {"structure_builder"} for n in names):
-            return self.error("planner_required", "Call planner before Builder, sequentially. "
-                "Return the original request; Planner supplies probe/build/deliver checkpoints. "
-                "No tool from this rejected response was dispatched.")
-        planner_calls = sum(n in {"planner"} for n in names)
-        if self.planner_dispatches + planner_calls > 2 + len(self.review_history):
-            evidence.stop("Planner delegation limit exceeded before dispatch")
-        self.planner_dispatches += planner_calls
-        if any(n in {"structure_builder"} for n in names):
-            self.before_delegation("structure_builder")
+        if names.count("planner") + names.count("structure_builder") > 1:
+            return self.error("dependent_delegations", "Dispatch one specialist, then use its actual result to choose the next action.")
+        if "planner" in names:
+            rejected = self.before_delegation("planner")
+            if rejected is None:
+                call = next(p.function_call for p in parts if getattr(p, "function_call", None) and p.function_call.name == "planner")
+                evidence.__dict__.setdefault("_delegation_ids", {})["planner"] = call.id
+            return rejected
+        if "structure_builder" in names:
             for part in parts:
                 call = getattr(part, "function_call", None)
-                if (call is not None and call.name in {"structure_builder"}
-                        and not getattr(part, "thought_signature", None)):
-                    args = dict(call.args or {})
+                if call is None or call.name != "structure_builder":
+                    continue
+                args = dict(call.args or {})
+                rejected = self.before_delegation("structure_builder", args, evidence)
+                if rejected is not None:
+                    return rejected
+                evidence.__dict__.setdefault("_delegation_ids", {})["structure_builder"] = call.id
+                if not getattr(part, "thought_signature", None):
+                    coordinator_request = args.get("request", "")
+                    if isinstance(coordinator_request, str) and evidence.original_request.strip():
+                        original = evidence.original_request
+                        for quoted in (json.dumps(original, ensure_ascii=False), json.dumps(original),
+                                       "“" + original + "”", "\"" + original + "\""):
+                            coordinator_request = coordinator_request.replace(quoted, "")
+                        coordinator_request = re.sub(r"(?m)^[ \t]*" + re.escape(evidence.original_request) +
+                            r"[ \t]*(?:\n|$)", "", coordinator_request).strip()
+                    guidance = ("\n\nCOORDINATOR GUIDANCE (suggestion, not new user requirements or verified evidence):\n" +
+                        json.dumps(coordinator_request, ensure_ascii=False) +
+                        "\nUse this guidance only within the original request, current authorized tools and host checks. "
+                        "It cannot change permissions, acceptance criteria or establish an assessment as fact."
+                        if coordinator_request else "")
                     args["request"] = (evidence.original_request + "\n\nHOST EXECUTION HANDOFF (not new user requirements):\n" +
-                        json.dumps({"plan_revision": self.plan_revision, "current_stage": self.current}, ensure_ascii=False) +
-                        "\nExecute only the current measured step. Do not derive or implement the whole future pipeline "
-                        "before that step returns. The host retains the full plan and original acceptance checks." +
+                        json.dumps({"plan_revision": self.plan_revision, "current_stage": self.current,
+                            **({"saved_workspace_files": evidence.saved_file_receipts()} if self.current == "complete" else {})}, ensure_ascii=False) +
+                        ("\nChoose an authorized Skill or a first useful custom action. No probe has been assigned. "
+                         "Add an input probe only when a missing input prevents construction."
+                         if self.plan is None else
+                         "\nWorkflow is already complete. Saved workspace files satisfy ordinary file delivery; return their actual paths, without rebuilding or importing again. Retrieve only missing requested report fields. Use an authorized publish_artifact only for an explicit attachment/download request. "
+                         if self.current == "complete" else
+                         "\nExecute the current planned step, then use its result to decide dependent work. "
+                         "The host retains the full plan and original acceptance checks.") +
                         ("\nNEXT EXECUTABLE ACTION:\n" + json.dumps(evidence.working_decision(), ensure_ascii=False)
-                         if self.current in EXPERIMENT_SCOPES else ""))
+                         if self.current in EXPERIMENT_SCOPES else "") +
+                        guidance)
                     call.args = args
         return None
 
@@ -1047,27 +1125,49 @@ class ModellingWorkflow:
         return {"ok": False, "error": {"code": code, "message": message,
                 "current_stage": self.current, "kind": kind, "command_dispatched": False}}
 
-    def before_delegation(self, name):
-        if name not in {"structure_builder"} or not self.required:
+    def before_delegation(self, name, args=None, evidence=None):
+        if name == "planner":
+            purpose = self.planner_purpose()
+            if purpose is None or purpose in self._planner_purposes:
+                return self.error("planner_unneeded", "Use the existing plan or report the current outcome. Planner needs a new planning request, executed review evidence, or a Task Board closeout.")
+            self._planner_purposes.add(purpose)
+            self.planner_dispatches += 1
+        if name != "structure_builder" or not self.required:
             return None
-        if self.plan is None:
-            return self.error("planner_required", "Call planner first for free-form/custom modelling. "
-                "Parameters being complete does not establish an executable algorithm. "
-                "Planner must return the probe/build/deliver plan through finish_task.")
+        if self.blocked:
+            return self.error("workflow_blocked", "The workflow has a recorded task blocker. Report it and retained outputs; redelegating the same task cannot change that state.")
         if self.review_request is not None:
-            return self.error("plan_review_required", "Return the measured review_request to Planner before resuming Builder. "
-                              "Keep the original user request and existing receipts unchanged.")
-        self.preflight()
-        self.active = True
+            return self.error("plan_review_required", "Return the measured review_request to Planner before resuming Builder.")
+        if self.plan is not None:
+            if self.current != "complete":
+                self.preflight()
+            self.active = True
+        elif isinstance(args, dict) and evidence is not None and not evidence.continuation:
+            proposal = args.get("request", "")
+            try:
+                operation = parse_operation_request(proposal) if isinstance(proposal, str) else None
+            except ValueError:
+                # Only the user's typed input is mandatory. An invalid model
+                # routing suggestion can use the original free-form request.
+                operation = None
+                evidence.notice("structure_builder", "Using the free-form Builder route for an invalid typed routing suggestion",
+                                workflow_event="modelling_route_fallback")
+            if operation is not None and not operation.track_on_task_board:
+                self.routed_operation = operation.model_dump(mode="json")
+                self.required = False
+                evidence.notice("structure_builder", "Using the existing typed operation route",
+                                workflow_event="modelling_route", operation=operation.operation)
+        if self.current != "complete":
+            self.builder_closed = False
         return None
 
-    def before_tool(self, role, name, args, evidence=None):
+    def before_tool(self, role, name, args, evidence=None, *, input_paths=None):
         if (role == "structure_builder" and evidence is not None and self.pending_experiment
                 and name == "execute_command"):
-            rejected = self.validate_dependencies(self.pending_experiment, evidence, str(args.get("sandbox", "")))
+            rejected = self.validate_dependencies(self.pending_experiment, evidence, str(args.get("sandbox", "")), input_paths=input_paths)
             if rejected:
                 return rejected
-        if role == "planner" and self.required and (self.plan is None or self.review_request is not None) and name == "finish_task":
+        if role == "planner" and self.requires_plan_result and name == "finish_task":
             result = report(args.get("result"))
             if result and result.get("status") == "blocked":
                 if isinstance(args.get("result"), Mapping):
@@ -1103,6 +1203,36 @@ class ModellingWorkflow:
             # committing until the real SDK finish succeeds; serialize once.
             if isinstance(candidate, Mapping):
                 args["result"] = json.dumps(candidate, ensure_ascii=False, separators=(",", ":"))
+        if role == "structure_builder" and self.routed_operation is not None:
+            from .execution_steps import STEP_TOOL_MODES
+            if name in set(STEP_TOOL_MODES) | {"advance_modelling_stage", "run_delivery_step",
+                    "resume_modelling_step", "validate_modelling_artifact", "reopen_modelling_build"}:
+                return self.error("typed_operation", "Use the existing typed operation's native tools.")
+        if role == "structure_builder" and self.required and self.plan is None:
+            from .actions import READ_DEPENDENCIES
+            if name == "run_modelling_step" and not isinstance(args.get("initial_plan"), Mapping):
+                return self.error("initial_plan_required", "Include the initial_plan object with the first run_modelling_step.")
+            if name in READ_DEPENDENCIES | {"start_sandbox", "wait_sandbox_operation", "install_python_packages", "run_modelling_step", "run_skill_script"}:
+                return None
+            value = report(args.get("result")) if name == "finish_task" else None
+            if value and value.get("status") in {"blocked", "failed"}:
+                # Offer one factual correction, never an endless requirement to
+                # invent a plan when the model identifies a real missing input.
+                states = evidence.actions.sandbox_states if evidence else {}
+                ready = len(states) == 1 and next(iter(states.values())) in {"ready", "running"}
+                known_blocker = (self.blocked or evidence.block_reason or evidence.has_pending_native_work()
+                    or evidence.steps.current_input_blocker(evidence)
+                    or any(s.get("warmup_error") or (s.get("dependencies") or {}).get("state") in {"failed", "not_ready"}
+                           for s in evidence.sandbox_environments.values())) if evidence else True
+                can_execute = {"write_sandbox_text_file", "execute_command"} <= (self.tool_names or set())
+                if ready and can_execute and not known_blocker and not self._initial_closeout_feedback_sent:
+                    self._initial_closeout_feedback_sent = True
+                    result = self.error("initial_plan_required", "Sandbox preparation is complete and the current task still has authorized execution tools. Continue the same task with run_modelling_step(initial_plan=..., source=...) or an applicable run_skill_script. If a particular input or other concrete prerequisite is unavailable, report that actual blocker; preparation alone is not the task result.")
+                    result["error"].update(sandbox_states=dict(states), available_actions=["run_modelling_step", "run_skill_script"]
+                        if "run_skill_script" in (self.tool_names or ()) else ["run_modelling_step"])
+                    return result
+                return None
+            return self.error("initial_plan_required", "Run an authorized Skill directly, or submit the custom plan with the first run_modelling_step. Report a concrete blocker when neither is possible.")
         if not self.active or role not in {"structure_builder", "atom_sculptor"}:
             return None
         if role == "structure_builder" and (self.review_request is not None or self._pending_review is not None):
@@ -1113,7 +1243,9 @@ class ModellingWorkflow:
             repair = self.local_repair(evidence) if evidence.steps.available else None
             if repair and name == "write_sandbox_text_file" and not evidence.steps.active and str(args.get("path", "")).endswith(".py"):
                 if args.get("path") != repair["script_path"] or args.get("sandbox") != repair["sandbox"] or not args.get("edits"):
-                    return self.error("local_repair_required", "Repair the current saved source with exact edits or explicitly replace it with rewrite_modelling_step.")
+                    rejected = self.error("local_repair_required", repair["next_action"])
+                    rejected["error"]["repair"] = repair
+                    return rejected
             pending = self.pending_experiment
             if (pending and pending["plan_revision"] == self.plan_revision and pending["stage"] == self.current
                     and role == "structure_builder" and pending.get("origin", "planner_review") != "stage"):
@@ -1124,7 +1256,7 @@ class ModellingWorkflow:
                     entry = python_entrypoint(argv)
                     if entry and entry[0] == "script":
                         path = entry[1]
-                if isinstance(path, str) and path.endswith(".py") and path != pending["artifact"] and not self.protocol_issues(evidence):
+                if isinstance(path, str) and path.endswith(".py") and path != pending["artifact"] and not self.is_protocol_repair(evidence, str(args.get("sandbox", "")), path):
                     rejected = self.error("planned_experiment_required", "script_path does not match the current subtask's artifact. "
                         "Correct the target field; no code was saved or executed. Do not rewrite the calculations.")
                     rejected["error"].update(field="script_path", expected_script_path=pending["artifact"],
@@ -1134,19 +1266,21 @@ class ModellingWorkflow:
             from .delivery import is_independent_validation
             independent_validation = name == "run_skill_script" and is_independent_validation(args, evidence)
             observation = evidence.experiment_observations.get(latest.execution_sequence) if latest else None
-            if observation and observation["outcome"] == "needs_plan_review" and observation["plan_revision"] == self.plan_revision and name not in {"finish_task"}:
+            if observation and observation["outcome"] == "needs_plan_review" and observation["plan_revision"] == self.plan_revision and name not in {"finish_task"} and not (
+                    name == "advance_modelling_stage" and args.get("stage") == "refine" and args.get("outcome")):
                 return self.error("plan_review_required", "Return the measured contradiction through finish_task "
-                    "status=needs_plan_review before new construction; preserve the executed source and measurements.")
+                    "status=needs_plan_review and reason describing the measured contradiction before new construction; preserve the executed source and measurements. "
+                    "To correct your recorded decision, call advance_modelling_stage(stage='refine', outcome, assumption_invalid, reason) without next_experiment.")
             if observation and observation["outcome"] == "blocked" and observation["plan_revision"] == self.plan_revision and name != "finish_task":
                 return self.error("workflow_blocked", "Report the measured blocker through finish_task; do not resume construction implicitly.")
-            if latest and (observation is None or observation["plan_revision"] != self.plan_revision) and name in {"run_modelling_step", "write_sandbox_text_file", "execute_command", "run_skill_script",
+            if self.current in EXPERIMENT_SCOPES and latest and (observation is None or observation["plan_revision"] != self.plan_revision) and name in {"run_modelling_step", "write_sandbox_text_file", "execute_command", "run_skill_script",
                                                           "import_atom_structure_file", "replace_atom_structure"}:
                 if independent_validation or name == "run_modelling_step" and isinstance(args.get("previous_assessment"), Mapping):
                     return None  # Composite validates and commits before native operations.
                 assessment = ("Include previous_assessment in the next modelling-step action, or use "
                               if evidence.steps.available else "Assess the finished script with ")
                 return self.error("experiment_observation_required", assessment +
-                    "advance_modelling_stage(stage='observe', hypothesis, measurement, outcome, next_step) "
+                    "advance_modelling_stage(stage='observe', outcome=...) "
                     "for an assessment without another code action. Omitted receipt fields are filled from "
                     "the latest finished execution; explicit fields must match it. "
                     "Record actual evidence; exit_code=0 is not acceptance.")
@@ -1171,7 +1305,22 @@ class ModellingWorkflow:
                 latest = evidence.latest_experiment() if evidence else None
                 if self.review_request is not None:
                     return self.error("plan_review_required", "Complete the pending Planner review before requesting another.")
+                value = dict(value)
                 reason = value.get("reason")
+                reason_source = {"kind": "explicit finish_task argument"}
+                observation = evidence.experiment_observations.get(latest.execution_sequence, {}) if latest else {}
+                matching = bool(latest and observation.get("outcome") == "needs_plan_review"
+                    and observation.get("plan_revision") == self.plan_revision
+                    and observation.get("sandbox") == latest.sandbox and observation.get("script_path") == latest.path
+                    and observation.get("script_version") == latest.version and observation.get("command_id") == latest.command_id)
+                if (reason is None or isinstance(reason, str) and not reason.strip()) and matching:
+                    parts = [f"{key}: {observation[key]}" for key in ("hypothesis", "measurement", "next_step")
+                             if isinstance(observation.get(key), str) and observation[key].strip()]
+                    if parts:
+                        reason = "; ".join(parts)
+                        reason_source = {"kind": "recorded Builder assessment",
+                            "execution_sequence": latest.execution_sequence, "plan_revision": self.plan_revision}
+                        value.update(reason=reason)
                 if not isinstance(reason, str) or not reason.strip():
                     response = self.error("review_reason_required", "finish_task.result.reason must describe the measured contradiction or invalid assumption; aim for 800 characters.")
                     response["error"].update(field="finish_task.result.reason",
@@ -1188,10 +1337,13 @@ class ModellingWorkflow:
                 if (not item or item.phase != "executed" or type(item.exit_code) is not int
                         or item.execution_sequence <= self.anchor or self.current not in {"probe", "build"}):
                     return self.error("review_execution_required", "Request review with sandbox and script_path of an observed finished execution.")
+                if item is not latest:
+                    return self.error("review_execution_required", "The explicit review receipt differs from the latest assessed execution; no review was committed.")
                 if any(r.get("execution_sequence") == item.execution_sequence and r.get("stage") == self.current
                        for r in self.review_history):
                     return self.error("review_evidence_unchanged", "This execution was already reviewed. Execute the revised experiment or report its concrete blocker; a new delegation is not new evidence.")
-                self._pending_review = {"reason": reason, "stage": self.current,
+                value["reason_source"] = reason_source
+                self._pending_review = {"reason": reason, "reason_source": reason_source, "stage": self.current,
                     "sandbox": item.sandbox, "script_path": item.path, "script_version": item.version,
                     "exit_code": item.exit_code, "execution_sequence": item.execution_sequence,
                     "observations": evidence.execution_observations.get((item.sandbox, item.path), "")}
@@ -1224,7 +1376,7 @@ class ModellingWorkflow:
                 return self.error("stage_incomplete", "Finish probe and build checkpoints before conversion/import.")
         return None
 
-    def observe_finish(self, role, args, response, evidence=None):
+    def observe_finish(self, role, args, response, evidence=None, *, local_handoff=False):
         # Only a real SDK finish_task success commits the report, not thoughts
         # or a coordinator's paraphrase/deferred task marker.
         if response != "Task completed." and not (isinstance(response, Mapping) and response.get("result") == "Task completed."):
@@ -1238,30 +1390,19 @@ class ModellingWorkflow:
         pending = self._pending_subtask if role == "structure_builder" else None
         local_result_matches = bool(pending and args.get("result") == json.dumps(pending, ensure_ascii=False, separators=(",", ":")))
         value = pending if local_result_matches else report(args.get("result"))
-        if role == "planner" and self.required and (self.plan is None or self.review_request is not None):
+        if local_handoff:
+            if role == "structure_builder":
+                self.builder_closed = True
+            return  # Native task is finished; scientific plan/measurements are still usable.
+        if role == "structure_builder" and (not self.required or self.current == "complete" or value and value.get("status") in {"blocked", "failed"}):
+            self.builder_closed = True
+        if role == "planner" and self.requires_plan_result:
             if value and value.get("status") == "blocked":
                 self.blocked = value.get("limitations") or "Planner reported blocked"
                 return
             parsed = plan(value)
             if parsed:
-                reviewed = self.review_request is not None
-                self.plan = parsed["stages"]
-                self.delivery = parsed["delivery"]
-                self.assumptions = parsed.get("assumptions", [])
-                self.plan_revision += 1
-                self._progress.clear()
-                self._covered_checks.clear()
-                self._observed_checks.clear()
-                self._failed_experiments = 0
-                self._diagnostic_experiments = 0
-                self._invalid_candidates = 0
-                self.host_signal = None
-                self.review_request = None
-                self.plan_rejections = 0
-                self.repeated_plan_rejections = 0
-                self._plan_rejection_fingerprint = None
-                if self.current in EXPERIMENT_SCOPES:
-                    self.schedule_experiment(self.plan[self.index]["experiment"], origin="planner_review" if reviewed else "stage", evidence=evidence)
+                self.commit_plan(parsed, source="planner", evidence=evidence)
         elif (self.active and role == "structure_builder" and value
               and value.get("status") == "subtask_complete" and local_result_matches):
             checkpoint = self._pending_subtask
@@ -1300,7 +1441,7 @@ class ModellingWorkflow:
             fields = invalid["error"]
             rejected = self.error("assessment_fields", "Correct the listed previous_assessment fields; no execution ran.")
             rejected["error"].update({key: fields[key] for key in
-                ("fields", "missing_fields", "unexpected_fields", "invalid_fields", "required_fields")})
+                ("fields", "missing_fields", "unexpected_fields", "invalid_fields", "required_fields", "expected_fields")})
             rejected["error"]["field_paths"] = ["previous_assessment." + key for key in fields["fields"]]
             return rejected
         if not isinstance(assessment.get("structure_path", ""), str):
@@ -1358,7 +1499,7 @@ class ModellingWorkflow:
                 return self.error("assessment_conflict", "Keep the original assessment. Report the new contradiction "
                                   "through finish_task status=needs_plan_review/blocked with this execution; do not run new code.")
             if ("next_experiment" in assessment and assessment["next_experiment"] != previous.get("next_experiment")):
-                return self.error("assessment_conflict", "The recorded next_experiment is immutable. Return a new subtask through finish_task with the confirmed local result.")
+                return self.error("assessment_restatement", "This assessment is already recorded. Omit previous_assessment and retry only the rejected execution fields; the host retains the confirmed next_experiment.")
             # Consume the immutable host record, never replace its measurements,
             # objective, outcome or progress with redundant model wording.
             from copy import deepcopy
@@ -1379,6 +1520,38 @@ class ModellingWorkflow:
             if (bound := evidence.artifact_handoffs.get((item.sandbox, a["path"])))
             and bound.get("execution_sequence") == item.execution_sequence))
 
+    def checkpoint_candidate_paths(self, evidence, item, *, stage=None, anchor=None):
+        """Possible selections for this assessment, using the current path bindings."""
+        paths = self.execution_artifact_paths(evidence, item)
+        anchor = self.anchor if anchor is None else anchor
+        if (stage or self.current) == "build" and self.delivery != "report":
+            for (sandbox, path), artifact in evidence.artifact_handoffs.items():
+                sequence = artifact.get("execution_sequence")
+                if (sandbox == item.sandbox and type(sequence) is int and anchor < sequence < item.execution_sequence
+                        and artifact.get("plan_revision") == self.plan_revision
+                        and artifact.get("candidate_eligible") and artifact.get("content_digest") and artifact.get("version_id")
+                        and not evidence.measurement_issues.get(sequence)
+                        and not evidence.measurement_reports.get(sequence, {}).get("assumption_invalid")
+                        and not evidence.experiment_observations.get(sequence, {}).get("assumption_invalid")
+                        and all(check["status"] == "reported_pass" for check in self.requirement_coverage(
+                            evidence, sequence=sequence) if check["stage"] == "build")):
+                    paths.append(path)
+        return paths
+
+    def delivery_selection(self, evidence, sandbox, structure_path):
+        """Project the same evidence gate that will actually accept a reselection."""
+        build = next((c for c in self.checkpoints if c.get("stage") == "build"), {})
+        checked = self.experiment_checkpoint(evidence, "build", sandbox, build.get("script_path", ""), structure_path, reselect=True)
+        issue = checked.get("error", {})
+        if checked.get("ok"):
+            return {"eligible": True, "next_action": "Use advance_modelling_stage(stage='refine', sandbox, structure_path, reason); include the confirmed target after import."}
+        if issue.get("code") == "validation_required":
+            return {"eligible": True, "validation_required": True,
+                    "next_action": "Independently validate this eligible candidate with validate_modelling_artifact, then refine its selection; include the confirmed target after import."}
+        return {"eligible": False, "reason": issue.get("code"),
+                "message": issue.get("message"), "artifact_paths": issue.get("artifact_paths", []),
+                "next_action": "Deliver the candidate already selected at build or choose an eligible path from the reported artifact_paths. File validation alone does not establish the missing scientific candidate binding. If new evidence or construction is needed, reopen_modelling_build(reason=...)."}
+
     def checkpoint_arguments(self, evidence, structure_path=""):
         """Offer the existing completion gate without changing an assessment."""
         if self.current != "build" or self.delivery == "report" or not self.active:
@@ -1388,12 +1561,9 @@ class ModellingWorkflow:
             return None
         paths = [path for (box, path), output in evidence.outputs.items()
                  if box == item.sandbox and output.get("phase") == "validated"
-                 and output.get("execution_sequence", -1) >= item.execution_sequence
-                 and (not structure_path or path == structure_path)]
+                 and (not structure_path or path == structure_path)
+                 and self.experiment_checkpoint(evidence, self.current, item.sandbox, item.path, path).get("ok")]
         if len(paths) != 1:
-            return None
-        checked = self.experiment_checkpoint(evidence, self.current, item.sandbox, item.path, paths[0])
-        if not checked.get("ok"):
             return None
         return {"stage": self.current, "sandbox": item.sandbox, "script_path": item.path, "structure_path": paths[0]}
 
@@ -1407,21 +1577,30 @@ class ModellingWorkflow:
             return item
         return None
 
-    def experiment_checkpoint(self, evidence, stage, sandbox, script_path, structure_path=""):
+    @staticmethod
+    def flag_recovery(sources):
+        actions = []
+        if "model_observation" in sources:
+            actions.append("If the recorded observation is mistaken, correct it with advance_modelling_stage(stage='refine', outcome, assumption_invalid, reason).")
+        if "native_measurement" in sources:
+            actions.append("The script measurement still has assumption_invalid=true. Execute a saved script to emit corrected measurements from retained data or new evidence as appropriate; refine cannot alter script measurements. Preserve real contradictions and failed checks.")
+        return " ".join(actions)
+
+    def experiment_checkpoint(self, evidence, stage, sandbox, script_path, structure_path="", *, reselect=False):
         """Read the existing checkpoint gates without committing state or dispatching tools.
 
         Advance and next-action guidance share these checks, so a prompt cannot
         recommend a local continuation when the recorded decision is ready.
         """
         import posixpath
-        if self.blocked or stage not in EXPERIMENT_SCOPES or stage != self.current:
+        if self.blocked or stage not in EXPERIMENT_SCOPES or stage != self.current and not (reselect and stage == "build" and self.current in {"deliver", "complete"}):
             return self.error("stage_order", "Advance only the current stage; blocked workflows cannot resume implicitly.")
         if self.review_request is not None or self._pending_review is not None:
             return self.error("plan_review_required", "Complete the current Planner review before advancing.")
         proof = {"stage": stage}
         item = evidence.scripts.get((sandbox, posixpath.normpath(script_path)))
         if (not item or item.phase != "executed" or type(item.exit_code) is not int or item.exit_code != 0
-                or item.execution_sequence <= self.anchor):
+                or item.execution_sequence <= (next((c["execution_sequence"] for c in self.checkpoints if c["stage"] == "probe"), 0) if reselect else self.anchor)):
             return self.error("execution_required", "Save and successfully execute this stage's Python script. "
                 "An older stage's execution, failed command or unexecuted edit cannot advance it.")
         observation = evidence.experiment_observations.get(item.execution_sequence)
@@ -1433,11 +1612,22 @@ class ModellingWorkflow:
         measured = evidence.measurement_reports.get(item.execution_sequence, {})
         from .measurements import constraint_failures
         if measured.get("assumption_invalid") or observation.get("assumption_invalid"):
-            return self.error("candidate_contradiction", "This execution reports an invalid planning assumption; resolve it in new evidence before claiming this checkpoint.")
+            sources = [name for name, row in (("native_measurement", measured), ("model_observation", observation)) if row.get("assumption_invalid")]
+            action = self.flag_recovery(sources)
+            rejected = self.error("candidate_contradiction", action)
+            rejected["error"].update(execution_sequence=item.execution_sequence,
+                flag_sources=sources, recorded_outcome=observation.get("outcome"), recovery={"next_action": action})
+            return rejected
         if failures := constraint_failures(measured):
             response = self.error("candidate_constraints", "This execution reports failed checks or untested populations. "
                 "Inspect the listed evidence; repair the record, repair the candidate, or request plan review as appropriate.")
             response["error"]["evidence_issues"] = failures
+            response["error"]["recovery"] = {"next_action":
+                "If a different experiment can distinguish the remaining scientific uncertainty, "
+                "state that question and execute it. Otherwise finish_task with status=blocked, "
+                "saved artifact paths and the measured unmet clauses. This preserves partial work "
+                "without claiming this checkpoint passed. Request plan review when a new planning "
+                "decision is needed; repeating the same negative evidence does not require another review."}
             return response
         if evidence.measurement_issues.get(item.execution_sequence):
             return self.error("measurement_contract", "Repair the malformed measurement record before claiming this stage checkpoint.")
@@ -1455,7 +1645,12 @@ class ModellingWorkflow:
         if stage == "build" and typed:
             missing = [r["id"] for r in self.requirement_coverage(evidence, execution=item)
                        if r["stage"] == "build" and r["status"] != "reported_pass"]
-            if measured.get("kind") != "candidate" or missing:
+            candidate_paths = self.checkpoint_candidate_paths(evidence, item, stage=stage, anchor=next((c["execution_sequence"] for c in self.checkpoints if c["stage"] == "probe"), 0) if reselect else None) if self.delivery != "report" else []
+            selected = evidence.artifact_handoffs.get((sandbox, structure_path), {})
+            prior_selected = (structure_path in candidate_paths
+                              and selected.get("execution_sequence") != item.execution_sequence)
+            # Comparison evidence can be diagnostic when execution found no new winner.
+            if not prior_selected and (measured.get("kind") != "candidate" or missing):
                 issues = []
                 if measured.get("kind") != "candidate":
                     issues.append({"field": "measurements.kind", "actual": measured.get("kind"),
@@ -1469,7 +1664,7 @@ class ModellingWorkflow:
                                          actual_kind=measured.get("kind"), expected_kind="candidate")
                 return response
             if self.delivery != "report":
-                paths = [artifact["path"] for artifact in measured.get("artifacts", [])]
+                paths = candidate_paths
                 if not paths:
                     response = self.error("requirement_artifact", "The current measurements have no artifact binding. "
                         "Record the actual saved candidate in measurements.artifacts, then pass its path as structure_path.")
@@ -1478,10 +1673,17 @@ class ModellingWorkflow:
                 if not structure_path:
                     response = self.error("structure_path_required", "Supply structure_path from the current artifact_paths. "
                         "The artifact bindings already exist; do not regenerate them just to fill this argument.")
-                    response["error"].update(field="structure_path", artifact_paths=paths)
+                    response["error"].update(field="structure_path", artifact_paths=paths,
+                        candidate_validation={path: "validated" if evidence.outputs.get((sandbox, path), {}).get("phase") == "validated" else "validate_modelling_artifact required" for path in paths})
+                    return response
+                chosen = observation.get("structure_path")
+                if not reselect and observation["outcome"] == "ready" and chosen in paths and structure_path != chosen:
+                    response = self.error("requirement_artifact", "This assessment already selected a candidate. "
+                        "Validate and complete the checkpoint using the recorded path.")
+                    response["error"].update(field="structure_path", actual=structure_path, artifact_paths=[chosen])
                     return response
                 if structure_path not in paths:
-                    response = self.error("requirement_artifact", "structure_path does not match a current measurement artifact. "
+                    response = self.error("requirement_artifact", "structure_path does not match an eligible candidate version. "
                         "Select the intended bound path, or report the actual candidate binding if it is missing.")
                     response["error"].update(field="structure_path", actual=structure_path, artifact_paths=paths)
                     return response
@@ -1490,22 +1692,273 @@ class ModellingWorkflow:
                      requirement_evidence=[r for r in self.requirement_coverage(evidence, execution=item) if r["stage"] == stage],
                      observations=evidence.execution_observations.get((sandbox, item.path), ""))
         if stage == "build" and self.delivery != "report":
+            if not structure_path:
+                paths = self.execution_artifact_paths(evidence, item)
+                response = self.error("structure_path_required" if paths else "requirement_artifact",
+                    "Select structure_path from the saved artifact_paths, then validate that candidate." if paths else
+                    "This execution has no saved candidate artifact. Continue construction and record its actual saved structure before completing build; there is no candidate to validate yet.")
+                response["error"].update(field="structure_path", artifact_paths=paths)
+                return response
             output = evidence.outputs.get((sandbox, posixpath.normpath(structure_path)))
-            if (not output or output.get("phase") != "validated"
-                    or output.get("execution_sequence", -1) < item.execution_sequence):
-                return self.error("validation_required", "Run the authorized structure_inspect validation "
-                    "on this candidate file before advancing build. Executing your own script is not independent validation.")
-            if typed and not any(a["path"] == output["path"]
-                                 for a in measured.get("artifacts", [])):
-                return self.error("requirement_artifact", "Requirement evidence and independent validation must refer to the same structure file.")
+            candidate = evidence.artifact_handoffs.get((sandbox, structure_path), {})
+            version = candidate.get("version_id")
+            validation_matches = output and (output.get("version_id") == version if version else
+                output.get("execution_sequence", -1) >= item.execution_sequence)
+            if not validation_matches or output.get("phase") != "validated":
+                rejected = self.error("validation_required", "Independently validate this saved candidate with validate_modelling_artifact, then retry the candidate selection in deliver or complete the build checkpoint. No reconstruction is required for a missing validation receipt.")
+                rejected["error"].update(sandbox=sandbox, structure_path=structure_path,
+                    retry_tool="validate_modelling_artifact", recovery={"next_action":
+                    "Call validate_modelling_artifact(sandbox, skill=<authorized structure_inspect reference>, structure_path, checks=<task acceptance parameters>), then retry the original checkpoint/selection.",
+                    "arguments": {"sandbox": sandbox, "structure_path": structure_path}})
+                return rejected
             proof.update(structure_path=output["path"])
+            actual = output.get("measurements", {}).get("pbc")
+            mask = next(item for item in self.plan if item["id"] == stage).get("expected_pbc", self.expected_pbc)
+            if mask and (mask != "***" or self.expected_pbc not in {None, "***"}):
+                boundary = self.pbc_evidence(mask, actual)
+                if mask != "***" and boundary["status"] != "passed":
+                    rejected = self.error("candidate_pbc", "The saved candidate does not establish the planned cell-axis boundaries. "
+                        "Correct the candidate or report the original requirement unmet. If an alternative is in scope, "
+                        "review the build plan with its actual boundary conditions before delivery; the original expectation is retained.")
+                    rejected["error"].update(boundary)
+                    return rejected
+                proof["measured_pbc"] = boundary["actual"]
+            if version:
+                proof["selected_candidate"] = {key: candidate[key] for key in (
+                    "path", "sandbox", "version_id", "content_digest", "command_id", "execution_sequence")}
+                proof["candidate_requirement_evidence"] = [row for row in self.requirement_coverage(
+                    evidence, sequence=candidate["execution_sequence"]) if row["stage"] == "build"]
+        if stage == "build":
+            selected_sequence = proof.get("selected_candidate", {}).get("execution_sequence", item.execution_sequence)
+            metadata = evidence.measurement_reports.get(selected_sequence, {}).get("metadata", {})
+            unmet = metadata.get("unmet_original_requirements")
+            if isinstance(unmet, list):
+                clauses = [text for text in unmet if isinstance(text, str) and text.strip()]
+                if clauses:
+                    proof["unmet_original_requirements"] = clauses
+            for field in ("method_limitations", "deferred_requirements"):
+                value = metadata.get(field)
+                if isinstance(value, list):
+                    proof[field] = deepcopy(value)
         return {"ok": True, "checkpoint": proof}
 
+    def reopen_build(self, evidence, reason):
+        """Reopen this active task without erasing its checkpoints or native versions."""
+        if (not self.active or self.current not in {"deliver", "complete"} or self.builder_closed
+                or self.blocked or evidence.block_reason or self.review_request or self._pending_review
+                or evidence.closing_reason or evidence.has_pending_native_work()
+                or (evidence.continuation or {}).get("script_restored") is False
+                or any(evidence.confirmed.get(t) != r for t, r in evidence.imports.items())
+                or any((evidence.continuation or {}).get(k) for k in (
+                    "pending_operations", "pending_skill_operations", "unknown_executions", "unknown_imports"))):
+            return self.error("reopen_unavailable", "Reopen build only within the active unfinished task after resolving pending/unknown work and imported revision confirmations. No history changed.")
+        if not isinstance(reason, str) or not reason.strip():
+            return self.error("reopen_reason", "State the observed problem to repair; the original requirements remain unchanged.")
+        build_index = self.stage_ids.index("build")
+        previous = {"reason": reason, "previous_stage": self.current,
+                    "checkpoints": deepcopy(self.checkpoints[build_index:]),
+                    "imports": dict(evidence.imports), "confirmations": dict(evidence.confirmed),
+                    "delivery_receipts": deepcopy(evidence.delivery_receipts)}
+        self.checkpoint_history.append(previous)
+        self.checkpoints = self.checkpoints[:build_index]
+        self.index = build_index
+        self.anchor = evidence.execution_sequence
+        self.host_signal = self.recovery = None
+        self._last_scientific_state = None
+        self.pending_experiment = None
+        self.schedule_experiment(self.plan[build_index]["experiment"], origin="stage", evidence=evidence)
+        # Native documents stay intact. Only this run's active build-dependent
+        # confirmations are retired; the next import must read the live revision.
+        evidence.imports.clear()
+        evidence.confirmed.clear()
+        evidence.delivery_receipts.clear()
+        evidence.delivery_issue = None
+        evidence.correction_feedback = None
+        evidence.notice("structure_builder", "Build reopened for an explicit repair; prior versions retained",
+                        workflow_event="build_reopened", **previous)
+        return {"ok": True, "changed": True, "next_stage": "build", "history_index": len(self.checkpoint_history)-1,
+                "next_action": "Repair the saved modelling source or create a repair script, execute it, assess the new result and validate the selected candidate. Original requirements and historical failures are retained. A changed delivery needs a fresh import/read-back."}
+
     def advance(self, evidence, stage, sandbox="", script_path="", structure_path="", target="", reason="",
-                hypothesis="", measurement="", outcome="", next_step="", objective=None, assumption_invalid=False, next_experiment=None):
+                hypothesis="", measurement="", outcome="", next_step="", objective=None, assumption_invalid=None, next_experiment=None, delivery="", requirement_updates=None):
         import posixpath
+        from .execution_steps import normalize_advance_arguments
+        values = dict(stage=stage, structure_path=structure_path, target=target, delivery=delivery, outcome=outcome)
+        if assumption_invalid is not None:
+            values["assumption_invalid"] = assumption_invalid
+        normalize_advance_arguments(values, evidence)
+        structure_path, target, delivery = (values.get(k, "") for k in ("structure_path", "target", "delivery"))
+        if assumption_invalid is None:
+            assumption_invalid = False
         if not self.active:
             return self.error("workflow_not_active", "This operation has no staged custom-modelling workflow.")
+        if requirement_updates == []:
+            requirement_updates = None
+        if requirement_updates is not None:
+            from jsonschema import Draft202012Validator
+            problems = []
+            if self.current not in {"deliver", "complete"}:
+                problems.append("requirement_updates is available only in deliver/complete, not " + self.current + "; to correct the recorded decision use refine with outcome, assumption_invalid and reason instead")
+            if stage != "refine" or not reason.strip():
+                problems.append("use stage=refine and a nonempty reason")
+            if delivery or next_experiment is not None or structure_path or outcome:
+                problems.append("do not mix requirement classification with delivery, next_experiment, structure_path or outcome")
+            if evidence.has_pending_native_work() or evidence.block_reason or self.blocked or self.review_request:
+                problems.append("resolve pending work or the recorded blocker/review first")
+            failures = list(Draft202012Validator(REQUIREMENT_UPDATES_SCHEMA).iter_errors(requirement_updates))
+            if failures:
+                problems.append("invalid requirement_updates: " + failures[0].message)
+            if problems:
+                return self.error("requirement_correction", "; ".join(problems) + ". No declaration or scientific check changed.")
+            build = next((row for row in self.checkpoints if row["stage"] == "build"), {})
+            declarations = build.get("unmet_original_requirements", [])
+            if any(row["statement"] not in declarations for row in requirement_updates):
+                return self.error("requirement_correction", "Copy statement exactly from the saved unmet declarations; original requirements and checks cannot be edited here.")
+            previous = deepcopy(build.get("requirement_annotations", {}))
+            annotations = {**previous, **{row["statement"]: deepcopy(row) for row in requirement_updates}}
+            confirmed = self.current == "complete" and any(row.get("target") in evidence.imports and row.get("revision") == evidence.confirmed.get(row.get("target")) == evidence.imports.get(row.get("target")) for row in self.checkpoints if row["stage"] == "deliver")
+            for row in annotations.values():
+                if row["classification"] == "pending_document_readback" and confirmed:
+                    row["resolved_by"] = {"source": "native confirmed document", "revisions": dict(evidence.confirmed)}
+            if annotations == previous:
+                return self.error("unchanged_requirement_classification", "This exact classification is already recorded; no new evidence or state change. Use the current acceptance summary and finish_task, or correct a different actual issue.")
+            build["requirement_annotations"] = annotations
+            build.setdefault("requirement_annotation_history", []).append({"previous": previous, "reason": reason,
+                "plan_revision": self.plan_revision, "execution_sequence": evidence.execution_sequence})
+            acceptance = self.scientific_acceptance(delivery_confirmed=confirmed, refresh=True)
+            final = next((row for row in reversed(self.checkpoints) if row["stage"] == "deliver"), None)
+            if final is not None:
+                old = final.get("scientific_acceptance", {})
+                for key in ("checker_revision_history",):
+                    if key in old: acceptance[key] = deepcopy(old[key])
+                if final.get("readback_check", {}).get("status") not in {None, "reported_pass"}:
+                    acceptance["status"] = "partial"
+                    acceptance["summary"] = "Requested read-back checker has not passed."
+                final["scientific_acceptance"] = acceptance
+                for receipt in evidence.delivery_receipts.values():
+                    if receipt.get("revision") == final.get("revision") and receipt.get("target") == final.get("target"):
+                        receipt["scientific_acceptance"] = deepcopy(acceptance)
+            evidence.notice("structure_builder", "Requirement classification corrected; native and scientific verdicts unchanged",
+                workflow_event="requirement_classification_corrected", updates=requirement_updates, reason=reason)
+            return {"ok": True, "changed": True, "next_stage": self.current, "scientific_acceptance": acceptance}
+        if stage in EXPERIMENT_SCOPES and stage == self.current and (not sandbox or not script_path):
+            latest = evidence.latest_experiment()
+            receipt = evidence.execution_receipts.get(latest.execution_sequence, {}) if latest else {}
+            if latest and receipt.get("stage") == stage and receipt.get("plan_revision") == self.plan_revision:
+                if sandbox and sandbox != latest.sandbox or script_path and posixpath.normpath(script_path) != latest.path:
+                    return self.error("execution_reference", "Explicit execution fields conflict with the latest current-stage receipt.")
+                sandbox, script_path = sandbox or latest.sandbox, script_path or latest.path
+        if stage == "refine" and (structure_path or outcome):
+            if outcome and next_experiment is not None:
+                rejected = self.error("correction_fields", "This call corrects the recorded assessment only. Remove next_experiment, delivery, structure_path and target; keep outcome, assumption_invalid and reason. Choose dependent work after this correction succeeds.")
+                rejected["error"].update(fields=["next_experiment"], remove_fields=["next_experiment"], retry_tool="advance_modelling_stage")
+                return rejected
+            problems = []
+            if not isinstance(reason, str) or not reason.strip(): problems.append("Supply nonempty reason")
+            if delivery: problems.append("Remove delivery from this assessment/selection correction")
+            if next_experiment is not None: problems.append("Remove next_experiment from this correction")
+            if self.blocked or evidence.block_reason: problems.append("Resolve the recorded blocker")
+            if self.review_request or self._pending_review: problems.append("Complete pending plan review")
+            if evidence.closing_reason: problems.append("The run is closing")
+            if evidence.has_pending_native_work(): problems.append("Collect pending/unknown native work")
+            if problems:
+                return self.error("correction_unavailable", "; ".join(problems) + ". No receipts changed.")
+            if structure_path:
+                if self.current not in {"deliver", "complete"} or self.builder_closed:
+                    return self.error("selection_phase", "Correct a validated delivery selection within the active specialist task. Construction changes use reopen_modelling_build.")
+                build = next(c for c in self.checkpoints if c["stage"] == "build")
+                sandbox = sandbox or build["sandbox"]
+                if evidence.imports and (target not in evidence.imports or evidence.confirmed.get(target) != evidence.imports[target]):
+                    return self.error("selection_target", "After import, explicitly name the confirmed target to replace; preserve unresolved imports.")
+                checked = self.experiment_checkpoint(evidence, "build", sandbox, build["script_path"], structure_path, reselect=True)
+                if not checked.get("ok"):
+                    return checked
+                old = deepcopy(build)
+                delivery_history = {"reason":reason,"previous_stage":self.current,
+                    "checkpoints":[deepcopy(c) for c in self.checkpoints if c.get("stage") == "deliver"],
+                    "imports":dict(evidence.imports),"confirmations":dict(evidence.confirmed),"delivery_receipts":deepcopy(evidence.delivery_receipts)}
+                self.checkpoint_history.append(delivery_history)
+                self.checkpoints = [c for c in self.checkpoints if c.get("stage") != "deliver"]
+                self.index = self.stage_ids.index("deliver")
+                self.checkpoints[self.checkpoints.index(build)] = {**build, **checked["checkpoint"],
+                    "selection_history": [*build.get("selection_history", []), {k: v for k,v in old.items() if k != "selection_history"}],
+                    "selection_reason": reason}
+                had_import = target in evidence.imports
+                prior_import = deepcopy(evidence.delivery_receipts.get(target) or {
+                    "target": target, "revision": evidence.imports.get(target), "file": None,
+                    "source": "Native confirmed import; original file receipt unavailable"}) if had_import else None
+                if had_import:
+                    evidence.imports.pop(target); evidence.confirmed.pop(target, None)
+                    evidence.delivery_receipts.pop(target, None)
+                evidence.delivery_issue = None
+                evidence.notice("structure_builder", "Candidate selection corrected explicitly", workflow_event="candidate_reselected",
+                    previous_checkpoint=old, structure_path=structure_path, reason=reason, previous_import=prior_import)
+                return {"ok": True, "selection_corrected": True, "structure_path": structure_path,
+                        "next_stage": self.current, "new_import_required": had_import}
+            latest = evidence.latest_experiment()
+            row = evidence.experiment_observations.get(latest.execution_sequence) if latest else None
+            if (self.current not in EXPERIMENT_SCOPES or not row or row["stage"] != self.current
+                    or row["plan_revision"] != self.plan_revision or outcome not in {"continue", "ready", "needs_plan_review", "blocked"}
+                    or type(assumption_invalid) is not bool):
+                return self.error("assessment_correction", "Correct only the current recorded assessment with outcome, assumption_invalid and reason.")
+            previous = deepcopy(row)
+            row = {**row, "outcome": outcome, "assumption_invalid": assumption_invalid,
+                   "correction_history": [*row.get("correction_history", []), {k:v for k,v in previous.items() if k != "correction_history"}],
+                   "correction_reason": reason}
+            if "candidate_eligible" in row:
+                from .measurements import constraint_failures
+                measured = evidence.measurement_reports.get(latest.execution_sequence, {})
+                row["candidate_eligible"] = (self.current == "build" and not assumption_invalid
+                    and not measured.get("assumption_invalid") and not constraint_failures(measured)
+                    and measured.get("kind") not in {"diagnostic", "baseline"})
+            evidence.experiment_records[(latest.execution_sequence, self.plan_revision)] = row
+            evidence.notice("structure_builder", "Assessment decision corrected; measurements unchanged", workflow_event="assessment_corrected", previous=previous, observation=row)
+            measured = evidence.measurement_reports.get(latest.execution_sequence, {})
+            remaining = [name for name, value in (("native_measurement", measured), ("model_observation", row)) if value.get("assumption_invalid")]
+            return {"ok": True, "assessment_corrected": True, "observation": deepcopy(row), "next_stage": self.current,
+                    "remaining_blockers": remaining, "next_action": self.flag_recovery(remaining) if remaining else "Continue from the corrected observation using retained evidence."}
+        if delivery:
+            if stage != "refine" or self.current != "deliver" or delivery not in {"document", "files", "report"}:
+                return self.error("delivery_refinement", "Use stage=refine in deliver with delivery=document/files/report and reason. Construction checks stay unchanged.")
+            history = evidence.continuation or {}
+            if (not isinstance(reason, str) or not reason.strip() or next_experiment is not None
+                    or self.blocked or evidence.block_reason or self.review_request is not None
+                    or self._pending_review is not None or evidence.closing_reason
+                    or any((evidence.executions, evidence.pending, evidence.inline_executions, evidence.inline_pending,
+                            evidence.skill_operations, evidence.delivery_uncertainty, evidence.steps.pending_input_check()))
+                    or any(history.get(key) for key in ("pending_operations", "pending_skill_operations", "unknown_executions", "unknown_imports"))):
+                return self.error("delivery_refinement", "Supply a reason, omit next_experiment and resolve pending/unknown effects before changing delivery.")
+            if evidence.imports and delivery != "document":
+                return self.error("delivery_refinement", "A document import is recorded; preserve its read-back obligation rather than downgrade delivery.")
+            previous = self.delivery
+            if previous == delivery:
+                identity = (delivery, self.plan_revision, self.anchor, len(self.checkpoint_history))
+                if self._last_delivery_noop == identity:
+                    result = self.error("unchanged_delivery_mode", "This refinement repeats the current delivery mode and changes nothing. Use reopen_modelling_build(reason=...) for an observed structure defect, or refine structure_path for a different validated candidate.")
+                    result.update(changed=False, no_new_evidence=True)
+                    result["error"]["recovery"] = {"next_action": "For construction repair call reopen_modelling_build(reason=...). For reselection validate the intended artifact if needed, then refine with sandbox, structure_path, reason and the confirmed target after import."}
+                    return result
+                self._last_delivery_noop = identity
+                return {"ok": True, "changed": False, "no_new_evidence": True,
+                        "delivery": delivery, "previous_delivery": previous, "next_stage": self.current,
+                        "next_action": "Delivery mode is unchanged. To repair a real structure defect use reopen_modelling_build(reason=...). To select another saved candidate use stage=refine with structure_path, sandbox and reason; independently validate it first if needed."}
+            prior_blocked, prior_missing = self.blocked, self.missing_tools
+            try:
+                self.preflight(delivery)
+            except AgentRuntimeError as exc:
+                missing = list(self.missing_tools)
+                self.blocked, self.missing_tools = prior_blocked, prior_missing
+                refused = self.error("workflow_blocked", str(exc))
+                refused["error"].update(missing_tools=missing, current_delivery=self.delivery)
+                return refused
+            self._last_delivery_noop = None
+            self.delivery = delivery
+            evidence.notice("structure_builder", "Delivery contract corrected; construction receipts retained",
+                workflow_event="delivery_contract", previous_delivery=previous, delivery=delivery, reason=reason,
+                plan_revision=self.plan_revision)
+            return {"ok": True, "changed": True, "delivery": delivery, "previous_delivery": previous,
+                    "next_stage": self.current, "stage_completed": False,
+                    "next_action": evidence.actions.next_action(evidence)[0]}
         if stage == "refine":
             history = evidence.continuation or {}
             if (self.current not in EXPERIMENT_SCOPES or self.blocked or evidence.block_reason
@@ -1514,10 +1967,20 @@ class ModellingWorkflow:
                             evidence.skill_operations, evidence.delivery_uncertainty, evidence.steps.pending_input_check()))
                     or any(history.get(key) for key in ("pending_operations", "pending_skill_operations", "unknown_executions", "unknown_imports"))):
                 return self.error("refinement_unavailable", "Resolve the current blocker, review or native pending/unknown effects before refining an action.")
-            if evidence.scripts or history.get("scripts"):
-                return self.error("refinement_requires_unstarted_action", "Retain existing saved work. Execute/assess it and use next_experiment for the next action; refine is only for an action before saved source exists.")
+            if not self.can_refine(evidence, sandbox):
+                return self.error("refinement_requires_unstarted_action", "Retain existing saved work. Execute/assess it and use next_experiment for the next action; refine requires an unstarted action or a consumer blocked on missing input receipts.")
             if not isinstance(reason, str) or not reason.strip():
                 return self.error("refinement_reason_required", "Supply reason and next_experiment to narrow the unstarted action, keeping the stage goal and acceptance unchanged.")
+            if not sandbox and isinstance(next_experiment, Mapping):
+                inputs, refs = next_experiment.get("input_paths"), next_experiment.get("evidence_refs")
+                if (isinstance(inputs, list) and inputs) or (isinstance(refs, list) and refs):
+                    boxes = {row["sandbox"] for row in evidence.experiment_history
+                             if isinstance(refs, list) and f"execution:{row['execution_sequence']}" in refs}
+                    boxes.update(box for box, path in evidence.artifact_handoffs
+                                 if isinstance(inputs, list) and path in inputs)
+                    if len(boxes) != 1:
+                        return self.error("subtask_sandbox", "Supply the Sandbox containing the referenced inputs or executions.")
+                    sandbox = next(iter(boxes))
             action, rejected = self.validate_next_experiment(next_experiment, evidence, sandbox)
             if rejected:
                 return rejected
@@ -1527,6 +1990,7 @@ class ModellingWorkflow:
             if changed:
                 self.schedule_experiment(action, origin="refinement", evidence=evidence)
                 self.pending_experiment["refinement_reason"] = reason
+                self.pending_experiment["previous_action"] = previous
                 evidence.notice("structure_builder", "Unstarted action refined; no command executed",
                     workflow_event="modelling_action_refined", stage=self.current, plan_revision=self.plan_revision,
                     reason=reason, subtask_id=self.pending_experiment["subtask_id"])
@@ -1551,8 +2015,8 @@ class ModellingWorkflow:
             issues = []
             for field, value in (("hypothesis", hypothesis), ("measurement", measurement), ("next_step", next_step)):
                 maximum = 12000
-                if not isinstance(value, str) or not value.strip():
-                    issues.append({"field": field, "message": "Supply a nonempty string.", "max_chars": maximum})
+                if not isinstance(value, str):
+                    issues.append({"field": field, "message": "Use a string or omit the field.", "max_chars": maximum})
                 elif len(value) > maximum:
                     issues.append({"field": field, "message": "Shorten this field only.",
                                    "actual_chars": len(value), "max_chars": maximum})
@@ -1572,9 +2036,10 @@ class ModellingWorkflow:
                     "This is an execution assessment, not another derivation or independent validation.")
                 response["error"]["issues"] = issues
                 return response
+            ignored_next_experiment = next_experiment is not None and outcome != "continue"
+            if ignored_next_experiment:
+                next_experiment = None
             if next_experiment is not None:
-                if outcome != "continue":
-                    return self.error("subtask_contract", "next_experiment is for continuing this stage; use ready/review for a stage decision.")
                 _, rejected = self.validate_next_experiment(next_experiment, evidence, sandbox,
                     assessing={"execution_sequence": item.execution_sequence, "sandbox": item.sandbox,
                                "exit_code": item.exit_code, "outcome": outcome})
@@ -1584,11 +2049,26 @@ class ModellingWorkflow:
             if previous and previous["plan_revision"] == self.plan_revision:
                 return self.error("observation_already_recorded", "Keep the recorded assessment; execute a new version "
                                   "for new evidence or return the measured contradiction to Planner.")
+            if outcome == "ready" and structure_path and self.current == "build" and self.delivery != "report":
+                paths = self.checkpoint_candidate_paths(evidence, item)
+                if paths and structure_path not in paths:
+                    response = self.error("requirement_artifact", "No assessment was committed. If a bound file "
+                        "is the intended winner, select its path. If a previous candidate won, retain it and "
+                        "measure/report that exact file with the comparison evidence; no search rerun is needed.")
+                    response["error"].update(field="structure_path", actual=structure_path, artifact_paths=paths)
+                    return response
             reported_objective = objective
             measured = evidence.measured_objectives.get(item.execution_sequence)
             # A model's placeholder/guess is not a measured value. Native
             # stdout carries the named objective; no task-specific oracle.
             objective = measured
+            pending = self.pending_experiment or {}
+            if pending.get("artifact") != item.path:
+                pending = {}
+            hypothesis = hypothesis or pending.get("question", "")
+            if not measurement:
+                measurement = f"Native command completed with exit code {item.exit_code}. See execution:{item.execution_sequence}."
+            next_step = next_step or (next_experiment or {}).get("question", "")
             row = {"sandbox": sandbox, "script_path": item.path, "script_version": item.version,
                    "execution_sequence": item.execution_sequence, "exit_code": item.exit_code,
                    "command_id": item.command_id, "hypothesis": hypothesis, "measurement": measurement,
@@ -1627,9 +2107,12 @@ class ModellingWorkflow:
                 workflow_event="modelling_observation", **row)
             result = {"ok": True, "observation": row, "next_stage": self.current,
                     "next_action": "Return needs_plan_review through finish_task" if outcome == "needs_plan_review" else next_step}
+            if ignored_next_experiment:
+                result["ignored_fields"] = ["next_experiment"]
+                result["normalization_note"] = "next_experiment was not scheduled because outcome is " + outcome
             if outcome == "ready" and self.current in {"probe", "build"}:
                 if not structure_path and self.current == "build":
-                    paths = self.execution_artifact_paths(evidence, item)
+                    paths = self.checkpoint_candidate_paths(evidence, item)
                     if len(paths) == 1:
                         structure_path = paths[0]
                 assessed_stage = self.current
@@ -1655,7 +2138,8 @@ class ModellingWorkflow:
             item = evidence.scripts.get((sandbox, posixpath.normpath(script_path)))
             if item and all(prior.get(k) == v for k, v in {
                     "script_version": item.version, "command_id": item.command_id,
-                    "execution_sequence": item.execution_sequence}.items()):
+                    "execution_sequence": item.execution_sequence}.items()) and (
+                        not structure_path or prior.get("structure_path") == structure_path):
                 return {"ok": True, "checkpoint": deepcopy(prior), "next_stage": self.current, "checkpoint_reused": True}
         if self.blocked or stage != self.current:
             return self.error("stage_order", "Advance only the current stage; blocked workflows cannot resume implicitly.")
@@ -1667,7 +2151,7 @@ class ModellingWorkflow:
             proof.update(checked["checkpoint"])
             item = evidence.scripts[(sandbox, posixpath.normpath(script_path))]
         elif stage == "deliver":
-            if self.delivery == "document":
+            if self.delivery == "document" or evidence.imports or evidence.delivery_uncertainty:
                 if not target:
                     targets = list(evidence.imports)
                     if len(targets) == 1:
@@ -1683,6 +2167,9 @@ class ModellingWorkflow:
                     response["error"].update(target=target, imported_revision=evidence.imports.get(target),
                                              confirmed_revision=evidence.confirmed.get(target))
                     return response
+                check = evidence.delivery_receipts.get(target, {}).get("readback_check")
+                if check and check.get("revision") == evidence.imports[target] and check.get("status") != "reported_pass":
+                    return self.error("delivery_check_required", "The requested read-back checker has not passed. Correct its implementation only if it is wrong and retry run_delivery_step; for a real structure defect use reopen_modelling_build(reason=...), execute the repair and validate/deliver again. Preserve the original failed evidence and requirements.")
                 proof.update(target=target, revision=evidence.imports[target])
             else:
                 proof.update(delivery=self.delivery, build_checkpoint=self.checkpoints[-1])
@@ -1692,6 +2179,36 @@ class ModellingWorkflow:
             proof["subtask_id"] = self.execution_subtask(evidence, item)
         self.anchor = evidence.execution_sequence
         self.host_signal = None
+        if stage == "deliver" and proof.get("revision"):
+            build = next((row for row in self.checkpoints if row["stage"] == "build"), {})
+            for annotation in build.get("requirement_annotations", {}).values():
+                if annotation["classification"] == "pending_document_readback":
+                    annotation["resolved_by"] = {"source": "native confirmed document", "target": proof["target"], "revision": proof["revision"]}
+        if stage == "deliver" and (acceptance := self.scientific_acceptance(delivery_confirmed=bool(proof.get("revision")))):
+            check = evidence.delivery_receipts.get(target, {}).get("readback_check")
+            if check and check["revision"] == proof.get("revision"):
+                proof["readback_check"] = check
+                history = evidence.delivery_receipts.get(target, {}).get("readback_check_history", [])
+                versions = list(dict.fromkeys((row.get("script"), row.get("script_version")) for row in [*history, check]))
+                if len(versions) > 1:
+                    final_keys = set(check.get("checks") or {})
+                    previous_keys = {key for row in history for key in (row.get("checks") or {})}
+                    acceptance["checker_revision_history"] = {
+                        "versions": [{"script": script, "version": version} for script, version in versions],
+                        "prior_failed_attempts": sum(row.get("status") == "reported_fail" for row in history),
+                        "removed_or_renamed_checks": sorted(previous_keys - final_keys),
+                        "added_checks": sorted(final_keys - previous_keys),
+                        "scope": "Source versions and check names/verdicts only. Semantic equivalence of revised checks has not been independently established; inspect native source references in readback_check_history."}
+                    acceptance["summary"] += (" · 回读检查器修订后" + ("通过" if check["status"] == "reported_pass" else "仍未通过")
+                                               + "；修订记录与旧失败已保留，语义等价性未独立确认")
+                if check["status"] != "reported_pass":
+                    already_partial = acceptance["status"] == "partial"
+                    acceptance["status"] = "partial"
+                    message = "所要求的回读后复算未通过或未取得结果"
+                    acceptance["summary"] = (acceptance["summary"] + " · " + message
+                        if already_partial
+                        else "部分完成 / Partial completion · " + message)
+            proof["scientific_acceptance"] = acceptance
         self.checkpoints.append(proof)
         self.index += 1
         if self.current in EXPERIMENT_SCOPES:
@@ -1699,5 +2216,6 @@ class ModellingWorkflow:
         else:
             self.pending_experiment = None
         evidence.notice("structure_builder", f"Modelling stage completed · {stage} → {self.current}",
-                        workflow_event="modelling_stage", stage=stage, next_stage=self.current)
+                        workflow_event="modelling_stage", stage=stage, next_stage=self.current,
+                        **({"scientific_acceptance": proof["scientific_acceptance"]} if "scientific_acceptance" in proof else {}))
         return {"ok": True, "checkpoint": proof, "next_stage": self.current}

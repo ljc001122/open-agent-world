@@ -32,9 +32,10 @@ class MemoryStore:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("managed", [False, True])
-@pytest.mark.parametrize("delegations", [1, 2])
-async def test_team_returns_real_task_results_to_coordinator(managed, delegations):
+@pytest.mark.parametrize("managed,delegations,routed", [
+    (False, 1, False), (False, 2, False), (True, 1, False), (True, 2, False), (True, 1, True)])
+async def test_team_returns_real_task_results_to_coordinator(managed, delegations, routed):
+    original = "Repeat the structure as a 1 x 1 x 1 supercell." if routed else TYPED_REQUEST
     root_turns = 0
     builder_turns = 0
     seen = []
@@ -49,14 +50,19 @@ async def test_team_returns_real_task_results_to_coordinator(managed, delegation
             assert evidence
             snapshot = json.loads(evidence[-1])
             stable = [json.loads(p.text.split("\n", 1)[1]) for c in request.contents for p in c.parts if p.text and p.text.startswith("HOST STABLE CONTEXT")][-1]
-            assert stable["original_user_request"] == TYPED_REQUEST
+            assert stable["original_user_request"] == original
             assert "Current speaker" not in stable["original_user_request"]
             declarations = [d.name for t in request.config.tools or [] for d in t.function_declarations or []]
             if "finish_task" in declarations:
+                if routed:
+                    assert stable["routed_operation"]["operation"] == "supercell"
+                    assert "run_modelling_step" not in declarations
                 builder_turns += 1
                 part = types.Part(function_call=types.FunctionCall(id=f"finish-{builder_turns}",
                     name="finish_task", args={"result": f"Verified result {builder_turns}"}))
             else:
+                if routed and root_turns == 0:
+                    assert stable["typed_operation_parameters"]["supercell"] == ["repetitions"]
                 # Every completed delegation survives SDK -> ManagedContext
                 # reconstruction, with the actual result and original call ID.
                 responses = [p.function_response for c in request.contents for p in c.parts
@@ -68,7 +74,7 @@ async def test_team_returns_real_task_results_to_coordinator(managed, delegation
                 seen.append(len(responses))
                 root_turns += 1
                 part = (types.Part(function_call=types.FunctionCall(id=f"delegate-{root_turns}",
-                    name="structure_builder", args={"request": f"Task {root_turns}"}))
+                    name="structure_builder", args={"request": TYPED_REQUEST if routed else f"Task {root_turns}"}))
                     if root_turns <= delegations else types.Part(text="Verified task completed."))
             yield LlmResponse(content=types.Content(role="model", parts=[part]))
 
@@ -86,8 +92,7 @@ async def test_team_returns_real_task_results_to_coordinator(managed, delegation
     await runtime.create_agent(config)
     events = [e async for e in runtime.execute(config,
         SimpleNamespace(run_id="fixture-run", context_id="fixture-context"),
-        SimpleNamespace(prompt="Current speaker: User. " + TYPED_REQUEST,
-                        task_prompt=TYPED_REQUEST))]
+        SimpleNamespace(prompt="Current speaker: User. " + original, task_prompt=original))]
     assert events[-1].run_status == "succeeded"
     assert builder_turns == delegations and root_turns == delegations + 1
     assert seen == list(range(delegations + 1))

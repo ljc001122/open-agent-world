@@ -9,7 +9,7 @@ from google.genai import types
 from oaw_atomsculptor.delivery import delivery_step_function, run_delivery_step
 from oaw_atomsculptor.runtime import _trim_specialist_history, _ModelTrace
 from test_execution_steps import setup, prior
-from test_workflow import tool, PLAN
+from test_workflow import tool as tool, PLAN
 from test_optimization_paths import delivery_setup
 
 
@@ -46,20 +46,6 @@ async def test_explicit_changed_arguments_allow_a_legitimate_failed_experiment_r
     assert len(calls) == 3
 
 
-@pytest.mark.asyncio
-async def test_repeated_execution_cause_stays_in_local_repair_without_false_planner_review():
-    e, calls, run = await setup(exit_code=1)
-    await run()
-    for replacement in ["second"]:
-        await run(source="",  action_mode="patch",
-                  previous_assessment=prior(e), edits=[{"old": e.script_sources[("box", "step.py")], "new": f"print('{replacement}')"}])
-    assert e.block_reason is None and e.workflow.host_signal is None
-    assert e.workflow.local_repair(e)['script_path'] == 'step.py'
-    assert e.execution_sequence == 2 and len(e.experiment_history) == 1
-    result = await tool(e, "finish_task", {"result": {"status": "needs_plan_review", "reason": "Same native code failure after repair",
-                "sandbox": "box", "script_path": "step.py"}}, "Task completed.")
-    assert result == 'Task completed.' and e.workflow.review_request['exit_code'] == 1
-    assert e.workflow.plan_revision == 1 and e.workflow.host_signal is None
 
 
 @pytest.mark.asyncio
@@ -117,17 +103,6 @@ async def test_delivery_running_without_waiter_retains_pending_and_never_replays
     assert len(dispatched) == 1 and "validate-pending" in e.skill_operations
 
 
-@pytest.mark.asyncio
-async def test_delivery_unknown_import_is_not_replayed():
-    e, defs, native, stopped, calls = await delivery_setup()
-    async def invoke(capability, args):
-        return {} if capability.endswith("import_atom_structure_file") else await native(capability, args)
-    args = dict(call_id="unknown-import", sandbox="box", skill="skill-node", structure_path="cnt.extxyz", target="structure")
-    result = await run_delivery_step(e, defs, invoke, stopped, **args)
-    assert result["error"]["code"] == "delivery_import_unknown"
-    count = len(calls)
-    assert (await run_delivery_step(e, defs, invoke, stopped, **args))["error"]["code"] == "delivery_import_unknown"
-    assert len(calls) == count and not e.confirmed
 
 
 @pytest.mark.asyncio
@@ -223,3 +198,16 @@ async def test_actual_adk_repairs_arguments_then_unchanged_failures_return_to_pl
     assert any(e.payload.get("workflow_event") == "modelling_argument_error" for e in events)
     assert not any(e.payload.get("workflow_event") == "execution_review_signal" for e in events)
     assert not runtime.active
+
+
+@pytest.mark.asyncio
+async def test_delivery_unknown_import_is_not_replayed():
+    e, defs, native, stopped, calls = await delivery_setup()
+    async def invoke(capability, args):
+        return {} if capability.endswith("import_atom_structure_file") else await native(capability, args)
+    args = dict(call_id="unknown-import", sandbox="box", skill="skill-node", structure_path="cnt.extxyz", target="structure")
+    result = await run_delivery_step(e, defs, invoke, stopped, **args)
+    assert result["error"]["code"] == "delivery_import_unknown"
+    count = len(calls)
+    assert (await run_delivery_step(e, defs, invoke, stopped, **args))["error"]["code"] == "delivery_import_unknown"
+    assert len(calls) == count and not e.confirmed

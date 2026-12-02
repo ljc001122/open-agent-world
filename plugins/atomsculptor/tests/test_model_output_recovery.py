@@ -21,7 +21,7 @@ def reply(part, *, truncated=False, tokens=7):
             prompt_token_count=100, candidates_token_count=tokens))
 
 
-def setup_runtime(model, *, managed=False):
+def setup_runtime(model, *, managed=False, limits=(32768, 2048)):
     dispatched = []
 
     class Provider:
@@ -35,7 +35,7 @@ def setup_runtime(model, *, managed=False):
 
     resolver = SimpleNamespace(
         resolve_runtime=lambda _: RuntimeModelConnection("openai", "output-fixture", "https://model.invalid", None),
-        context_limits=lambda _: (32768, 2048))
+        context_limits=lambda _: limits)
     runtime = AtomSculptorRuntime(Provider(), context_store=MemoryStore() if managed else None,
                                 model_connection_resolver=resolver)
     runtime._model = lambda *_: model
@@ -88,7 +88,9 @@ async def test_truncated_reasoning_recovers_inside_task_without_replaying_tools(
                     else types.Part(text="Blocked: construction not yet executed."))
             yield reply(part)
 
-    runtime, dispatched = setup_runtime(Fixture(), managed=managed)
+    # Keep the same recovery test on both explicit and delegated limits.
+    limits = (None, None) if managed else (32768, 2048)
+    runtime, dispatched = setup_runtime(Fixture(), managed=managed, limits=limits)
     config = AgentConfig("fixture", "Fixture", provider_config={"execution_mode": mode})
     events = []
     if fails_again:
@@ -102,7 +104,7 @@ async def test_truncated_reasoning_recovers_inside_task_without_replaying_tools(
         assert events[-1].run_status == "succeeded"
         assert "Blocked" in events[-1].payload["text"]  # No invented successful geometry.
     assert builder_turns == 3 and len(dispatched) == 1
-    assert len(set(request_caps)) == 1  # No increase in output allowance.
+    assert set(request_caps) == {limits[1]}  # Recovery never reinstates an OAW limit.
     returns = [e.payload for e in events if e.payload.get("elapsed_ms") is not None and e.payload.get("phase") == "model"]
     assert len(returns) == builder_turns + root_turns
     assert sum(r["output_tokens"] for r in returns) == (2048 + 7 + root_turns * 7 if fails_again else 1024 + 14 + root_turns * 7)

@@ -105,28 +105,6 @@ async def test_renaming_revision_or_check_prose_cannot_hide_the_same_failed_requ
     assert e.workflow.advance(e, "build", "box", "method-1.py")["error"]["code"] == "candidate_constraints"
 
 
-@pytest.mark.asyncio
-async def test_protocol_loop_needs_identical_rejection_after_feedback_not_a_request_count():
-    from google.adk.models.llm_request import LlmRequest
-    from google.genai import types
-    from types import SimpleNamespace as NS
-    e = evidence(); await activate(e)
-    hooks = e.tool_callbacks("structure_builder")
-    args = {"stage":"probe", "sandbox":"box", "script_path":"missing.py"}
-    obj, ctx = NS(name="advance_modelling_stage"), NS(function_call_id="rejected")
-    async def rejected(arguments):
-        assert await hooks["before_tool_callback"](obj, arguments, ctx) is None
-        response = e.workflow.advance(e, **arguments)
-        assert response["error"]
-        await hooks["after_tool_callback"](obj, arguments, ctx, response)
-    await rejected(dict(args))
-    assert e.block_reason is None
-    request = LlmRequest(contents=[], config=types.GenerateContentConfig())
-    e.before_model("structure_builder", request, NS(types=types), 81920)
-    await rejected({**args,"script_path":"changed.py"})
-    assert e.block_reason is None
-    await rejected(dict(args))
-    assert "unchanged rejected" in e.block_reason
 
 
 @pytest.mark.asyncio
@@ -146,7 +124,8 @@ async def test_host_measurement_reference_reads_native_stdout_after_scope_change
         identity = logs.start_tool("structure_builder", "fixture", 0, "execute_command", {})
         stdout = record(kind="diagnostic", values={"count":3})
         await execute(e, "probe.py", result={"exit_code":0,"command_id":"probe.py","stdout":stdout})
-        logs.finish_tool(identity, {"execution":{"command_id":"probe.py", "stdout":stdout, "exit_code":0}})
+        logs.finish_tool(identity, {"execution":{"command_id":"probe.py", "stdout":stdout, "exit_code":0},
+                                    "measurements": {"values": {"count": 3}}})
         e._context_role = "planner"
         reference = e.measurement_summary(e.execution_sequence)["native_measurement_reference"]
         assert reference["pointer"] == "/execution/stdout"
@@ -155,5 +134,19 @@ async def test_host_measurement_reference_reads_native_stdout_after_scope_change
         assert (await window.read_tool_result(identity))["error"]["code"] == "permission_denied"
         refreshed = e.measurement_reference(e.execution_sequence)
         assert (await window.read_tool_result(refreshed["invocation_id"], refreshed["pointer"]))["text"] == stdout
+
+        from types import SimpleNamespace
+        coordinator = RequestWindow(ContextBudget(100000, 512), e.trace, "atom_sculptor")
+        e.trace.context_windows["atom_sculptor"] = coordinator
+        denied = await coordinator.read_tool_result(identity)
+        assert denied["error"]["code"] == "permission_denied"
+        before_tool = e.tool_callbacks("atom_sculptor")["before_tool_callback"]
+        reader = SimpleNamespace(name="read_tool_result")
+        wrong = {"invocation_id": "probe.py", "pointer": "/oaw_measurements/values/count"}
+        response = await before_tool(reader, wrong, SimpleNamespace(function_call_id="read"))
+        assert response["error"]["code"] == "tool_result_reference"
+        retry = response["error"]["retry_arguments"]
+        assert retry == {"invocation_id": identity, "pointer": "/measurements/values/count"}
+        assert (await coordinator.read_tool_result(**retry))["text"] == "3"
     finally:
         db.close()

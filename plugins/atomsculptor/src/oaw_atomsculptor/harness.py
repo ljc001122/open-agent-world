@@ -38,7 +38,8 @@ class HarnessLimits(BaseModel):
         description="Optional total request budget; null disables the former default 32-call cutoff.")
     # None inherits OAW's selected model output limit; role caps are opt-in.
     specialist_output_tokens: int | None = Field(default=None, ge=1024, le=262144)
-    coordinator_output_tokens: int = Field(default=4096, ge=512, le=65536)
+    coordinator_output_tokens: int | None = Field(default=None, ge=512, le=65536,
+        description="Optional coordinator ceiling. Null inherits the selected model output limit.")
     max_run_seconds: int | None = Field(default=None, ge=30, le=14400,
         description="Total Run wall-clock limit; null disables it.")
     closeout_reserve_seconds: int = Field(default=180, ge=0, le=1800)
@@ -87,8 +88,10 @@ class HarnessLimits(BaseModel):
                 and type(value.get("action_recovery_seconds")) is int
                 and (value["model_action_seconds"], value["action_recovery_seconds"]) in {(60, 30), (600, 600)}):
             upgraded.update(model_action_seconds=None, action_recovery_seconds=None)
-        # Cards persist the old defaults. Migrate the exact old output policy
-        # together, not a separately customized specialist/Run/recovery cap.
+        # Old cards serialized the coordinator ceiling even when untouched.
+        if type(value.get("coordinator_output_tokens")) is int and value["coordinator_output_tokens"] == 4096:
+            upgraded["coordinator_output_tokens"] = None
+        # Migrate the exact old specialist output policy together.
         if (type(value.get("max_output_tokens")) is int and value["max_output_tokens"] == 65536
                 and type(value.get("specialist_output_tokens")) is int and value["specialist_output_tokens"] == 16384
                 and ("recovered_action_output_tokens" not in value or
@@ -124,6 +127,7 @@ class RunEvidence:
         self.model_requests = 0
         self.closing_reason = None
         self.script_sources = {}
+        self._excerpt_source_versions = set()
         self.current_script_key = None
         self.output_tokens = 0
         self.reasoning_tokens = None
@@ -152,7 +156,6 @@ class RunEvidence:
         self.execution_observations: dict[tuple[str, str], str] = {}
         self.experiment_records: dict[tuple[int, int], dict[str, Any]] = {}
         self.scripts: dict[tuple[str, str], ScriptEvidence] = {}
-        self.denied_writes: dict[tuple[str, str], int] = {}
         self.executions: dict[str, list[tuple[tuple[str, str], str]]] = {}
         self.pending: dict[str, list[tuple[tuple[str, str], str]]] = {}
         self.inline_executions: dict[str, dict[str, Any]] = {}
@@ -168,6 +171,7 @@ class RunEvidence:
         self.sandbox_environments: dict[str, dict[str, Any]] = {}
         self.delivery_uncertainty = {}
         self.delivery_issue = None
+        self.delivery_receipts = {}
         self.imports: dict[str, Any] = {}
         self.import_details: dict[str, Mapping[str, Any]] = {}
         self.confirmed: dict[str, Any] = {}
@@ -225,34 +229,133 @@ class RunEvidence:
         self.notice("structure_builder", text, workflow_event=workflow_event,
                     operation_id=payload.get("operation_id"), sandbox=sandbox, operation_progress=safe)
 
+    def recovery_feedback(self, role):
+        feedback = self.correction_feedback or {}
+        return {k: v for k, v in feedback.items() if k != "current_experiment"} if (
+            feedback.get("role") == role and feedback.get("plan_revision") == self.workflow.plan_revision) else None
+
     def stop(self, reason: str) -> None:
         raise HarnessStopped(f"AtomSculptor stopped before completion: {reason}. "
                                 "Inspect Sandbox files and document state before retrying; "
                                 "successful writes do not prove execution or validation.")
 
-    def record_rejection(self, role, name, args, rejected):
-        """Detect a confirmed unchanged protocol loop after feedback was sent.
+    def has_pending_native_work(self, *, include_unknown_import=True):
+        return any((self.steps.active, self.executions, self.pending, self.inline_executions,
+                    self.inline_pending, self.skill_operations,
+                    include_unknown_import and self.delivery_uncertainty, self.steps.pending_input_check()))
 
-        Changed fields or host state remain repairable. Pending native work is
-        never treated as a protocol loop, and no request/time count is involved.
-        """
+    def protocol_progress(self):
+        """Native changes only; new requests/delegations and prose are not progress."""
+        return json.dumps({
+            "plan_revision": self.workflow.plan_revision, "stage": self.workflow.current,
+            "execution_sequence": self.execution_sequence, "anchor": self.workflow.anchor,
+            "environment": self.environment_revisions,
+            "scripts": [(key, item.version, item.command_id) for key, item in self.scripts.items()],
+            "assessments": self.experiment_observations,
+            "outputs": [(key, row.get("phase"), row.get("execution_sequence"), row.get("command_id"),
+                         row.get("version_id"), row.get("validation")) for key, row in self.outputs.items()],
+            "imports": self.imports, "confirmed": self.confirmed,
+        }, sort_keys=True, default=str)
+
+    def record_rejection(self, role, name, args, rejected):
+        """Bound protocol failures in one native state, including across delegations."""
         error = rejected.get("error", {})
-        if (not isinstance(error, Mapping) or error.get("kind") not in {"argument_validation", "workflow_state", "step_contract"}
-                or self.pending or self.executions or self.inline_pending or self.skill_operations):
+        if not isinstance(error, Mapping):
             return
-        state = {"role": role, "tool": name, "arguments": args, "error": error.get("code"),
-                 "plan_revision": self.workflow.plan_revision, "stage": self.workflow.current,
-                 "execution_sequence": self.execution_sequence, "environment": self.environment_revisions,
-                 "artifacts": [(k, v.get("execution_sequence")) for k, v in self.artifact_handoffs.items()]}
-        fingerprint = json.dumps(state, sort_keys=True, default=str)
-        previous = self._rejected_actions.get(fingerprint)
-        if previous and previous["feedback_offered"]:
-            self.block_reason = f"unchanged rejected {name} action after corrective feedback ({error.get('code')}); no native work dispatched"
-            self.notice(role, self.block_reason, workflow_event="protocol_repair_stalled", error_code=error.get("code"))
-        self._rejected_actions[fingerprint] = {"role": role, "feedback_offered": False}
+        if error.get("code") in {"unchanged_delivery_check", "unchanged_delivery_mode"}:
+            return
+        if (self.semantic_tool(name) in READ_DEPENDENCIES
+                or error.get("kind") not in {"argument_validation", "workflow_state", "step_contract"}
+                or error.get("command_dispatched") is True or self.has_pending_native_work()):
+            return
+        if name == "resume_modelling_step" and self.steps._target_rejection is not None:
+            args = self.steps._target_rejection["arguments"]
+        progress = self.protocol_progress()
+        fingerprint = json.dumps({"role": role, "tool": name, "arguments": args,
+                                  "error": error.get("code"), "progress": progress}, sort_keys=True, default=str)
+        # Count the same blocked operation even if error codes alternate or the
+        # model changes dummy values. No feedback, no repeated-failure increment.
+        key = (role, name)
+        counters = self.__dict__.setdefault("_protocol_failures", {})
+        chain = counters.get(key)
+        if not chain or chain["progress"] != progress:
+            chain = counters[key] = {"progress": progress, "count": 0, "handed_off": False}
+        last = next((r for r in reversed(list(self._rejected_actions.values()))
+                     if r["role"] == role and r["tool"] == name and r.get("progress") == progress), None)
+        if chain["count"] == 0 or last and last["feedback_offered"]:
+            chain["count"] += 1
+        if chain["count"] >= self.limits.repeated_error_limit:
+            if name != "finish_task" or role not in {"structure_builder", "planner"}:
+                message = f"Repeated rejected {name} without native progress ({error.get('code')}); no native work dispatched"
+                if chain["handed_off"] or role not in {"structure_builder", "planner"} or self.direct_builder:
+                    self.block_reason = message + "; coordinator recovery did not resolve the retained blocker"
+                    if chain["handed_off"] and role in {"structure_builder", "planner"} and not self.direct_builder:
+                        self._terminal_protocol_issue = {"role": role, "tool": name, "code": error.get("code"),
+                            "message": self.block_reason, "progress": progress, "terminal": True,
+                            "next_action": "Report the unresolved protocol blocker and retained files; no further delegation or execution."}
+
+                else:
+                    self._protocol_handoff = {"role": role, "tool": name, "code": error.get("code"),
+                        "message": error.get("message", message),
+                        "missing_fields": error.get("missing_fields", []),
+                        "remove_fields": error.get("remove_fields", error.get("unexpected_fields", [])),
+                        "retry_arguments": error.get("retry_arguments"),
+                        "next_action": "Delegate a correction of these exact fields using retained evidence, or report the blocker and saved files. Do not ask Planner to reinterpret a protocol error. A further unchanged recovery failure will stop this run."}
+                self.notice(role, message, workflow_event="protocol_repair_stalled", error_code=error.get("code"))
+        self._rejected_actions.pop(fingerprint, None)
+        self._rejected_actions[fingerprint] = {"role": role, "feedback_offered": False,
+            "code": error.get("code"), "tool": name, "progress": progress,
+            "arguments": deepcopy(args) if name == "finish_task" else None,
+            "plan_revision": self.workflow.plan_revision, "stage": self.workflow.current,
+            "execution_sequence": self.execution_sequence}
+
+    def protocol_handoff_result(self, role, call_id, issue):
+        chain = self.__dict__.get("_protocol_failures", {}).get((role, issue.get("tool")))
+        if chain and chain["progress"] == self.protocol_progress():
+            if chain["handed_off"]:
+                self.block_reason = "Coordinator recovery returned to the same protocol blocker without native progress: " + str(issue.get("message") or issue.get("code"))
+            chain["handed_off"] = True
+            chain["count"] = 0
+        value = {"status":"blocked", "reason":"This specialist delegation could not repair a repeated protocol rejection; coordinator action is needed.",
+                 "host_handoff":{"scope":"delegation", **issue}, "files":self.saved_file_receipts()}
+        encoded = json.dumps(value, ensure_ascii=False)
+        self.__dict__.setdefault("_host_handoff_calls", {})[call_id] = (role, encoded)
+        return encoded
+
+    def protocol_handoff_response(self, role, bindings):
+        issue = self.__dict__.get("_protocol_handoff")
+        terminal = self.__dict__.get("_terminal_protocol_issue")
+        if terminal and terminal["progress"] == self.protocol_progress() and terminal["role"] == role:
+            issue = {key: value for key, value in terminal.items() if key != "progress"}
+        if not issue or issue["role"] != role or bindings is None or self.has_pending_native_work():
+            return None
+        from uuid import uuid4
+        from google.adk.models.llm_response import LlmResponse
+        call_id = "host-handoff-" + uuid4().hex
+        result = self.protocol_handoff_result(role, call_id, issue)
+        self._protocol_handoff = None
+        self.notice(role, "Returning retained protocol-repair evidence to coordinator through native finish_task",
+                    workflow_event="specialist_handoff_fallback", error_code=issue.get("code"), host_generated=True)
+        return LlmResponse(content=bindings.types.Content(role="model", parts=[bindings.types.Part(
+            function_call=bindings.types.FunctionCall(id=call_id, name="finish_task", args={"result":result}))]))
+
+    def mark_rejection_feedback(self, role, request):
+        """A provider response confirms this outbound feedback was reachable."""
+        latest = next((r for r in reversed(list(self._rejected_actions.values())) if r["role"] == role), None)
+        if latest is None:
+            return
+        names = {self.semantic_tool(d.name) for tool in getattr(request.config, "tools", None) or []
+                 for d in tool.function_declarations or []}
+        repair_tools = READ_DEPENDENCIES | {latest["tool"], "resume_modelling_step", "advance_modelling_stage",
+            "run_modelling_step", "patch_modelling_step", "rewrite_modelling_step"}
+        text = request.model_dump_json()
+        if names & repair_tools and latest["code"] and latest["code"] in text:
+            latest["feedback_offered"] = True
 
     def closeout_checkpoint(self, reason):
-        current = self.scripts.get(self.current_script_key) or self.latest_experiment()
+        current = self.scripts.get(self.current_script_key)
+        if current is None or self.execution_receipts.get(current.execution_sequence, {}).get("purpose") == "supporting_check":
+            current = self.latest_experiment()
         repair_source = ({"sandbox": current.sandbox, "script_path": current.path, "command_id": current.command_id,
                           "source": self.script_sources.get((current.sandbox, current.path))}
                          if current and self.workflow.current in {"probe", "build"}
@@ -270,9 +373,12 @@ class RunEvidence:
                 "continuation_evidence": deepcopy(self.continuation),
                 "validated_files": list(self.outputs.values()), "document_import_revisions": dict(self.imports),
                 "document_confirmations": dict(self.confirmed),
+                "delivery_receipts": deepcopy(self.delivery_receipts),
                 "pending_operations": [*self.pending, *self.inline_pending], "pending_skill_operations": list(self.skill_operations),
                 "unknown_executions": [*self.executions, *self.inline_executions], "unknown_imports": dict(self.delivery_uncertainty),
                 "model_requests": self.model_requests, "output_tokens": self.output_tokens,
+                "pending_model_action": self.actions.last_action,
+                "output_limit_recoveries": dict(self.output_recoveries),
                 "argument_issue": self.steps.argument_issue,
                 "execution_steps": self.steps.snapshot(),
                 "current_experiment": self.current_experiment(), "correction_feedback": self.correction_feedback,
@@ -308,6 +414,10 @@ class RunEvidence:
             return False
         workflow = self.workflow
         workflow.plan = deepcopy(parsed["stages"])
+        workflow.quoted_requirements = {key: quote for key, quote in (saved.get("quoted_requirements") or {}).items()
+                                        if isinstance(key, str) and isinstance(quote, str)}
+        workflow.expected_pbc = saved.get("expected_pbc")
+        workflow.plan_source = saved.get("plan_source") or "planner"
         workflow.active = bool(saved.get("active"))
         workflow.delivery = parsed["delivery"]
         workflow.assumptions = deepcopy(parsed.get("assumptions", []))
@@ -317,6 +427,7 @@ class RunEvidence:
                                 if row.get("stage") in ids[:workflow.index]]
         workflow.review_request = deepcopy(saved.get("review_request"))
         workflow.review_history = deepcopy(saved.get("review_history", []))
+        workflow.checkpoint_history = deepcopy(saved.get("checkpoint_history", []))
         # Do not copy active dispatches, validation, source caches or confirmations.
         # Those describe past resource states, not current admission/acceptance.
         self.continuation = {"source_run_id": source_run_id, "stage": stage,
@@ -328,6 +439,7 @@ class RunEvidence:
             "pending_skill_operations": deepcopy(checkpoint.get("pending_skill_operations", [])),
             "unknown_executions": deepcopy(checkpoint.get("unknown_executions", [])),
             "unknown_imports": deepcopy(checkpoint.get("unknown_imports", {})),
+            "delivery_receipts": deepcopy(checkpoint.get("delivery_receipts", {})),
             "policy": "Historical evidence only. Read saved files/results before reuse; validate current files and read back current document revisions. Never replay unresolved effects."}
         experiment = self.continuation["current_experiment"]
         measured = (checkpoint.get("current_experiment") or {}).get("measurements")
@@ -351,6 +463,8 @@ class RunEvidence:
         if experiment.get("command_id") and experiment.get("sandbox"):
             experiment["result_reference"] = _command_result_reference(experiment["sandbox"], experiment["command_id"])
         prior = checkpoint.get("continuation_evidence") or {}
+        if not self.continuation["delivery_receipts"]:
+            self.continuation["delivery_receipts"] = deepcopy(prior.get("delivery_receipts", {}))
         for field in ("scripts", "current_experiment", "artifact_handoffs"):
             missing = (not self.continuation[field].get("command_id") if field == "current_experiment"
                        else not self.continuation.get(field))
@@ -372,8 +486,14 @@ class RunEvidence:
                 self.actions.successful_measurements.add((row["sandbox"], row["source_version"]))
         # Preserve completed import identities, but require a new live read-back.
         self.imports = deepcopy(checkpoint.get("document_import_revisions", {}))
-        self.import_details = {target: {} for target in self.imports}
+        self.import_details = {target: deepcopy(checkpoint.get("delivery_receipts", {}).get(target, {}).get("import", {})) for target in self.imports}
         self.delivery_uncertainty = deepcopy(checkpoint.get("unknown_imports", {}))
+        if stage == "deliver":
+            build = next((row for row in workflow.checkpoints if row.get("stage") == "build"), {})
+            script = next((row for row in checkpoint.get("scripts", []) if row.get("sandbox") == build.get("sandbox")
+                           and row.get("path") == build.get("script_path")), None)
+            if script:
+                self._continuation_repair = {"script": {**deepcopy(script), "phase": "written", "command_id": None}, "source": None}
         if stage in {"probe", "build"}:
             action = saved.get("pending_experiment") or workflow.plan[workflow.index]["experiment"]
             workflow.schedule_experiment(action, origin="continuation")
@@ -412,8 +532,34 @@ class RunEvidence:
         (source-less) checkpoints expose the live file for editing, without
         attributing a historical failure to its current bytes.
         """
+        import asyncio
         pending = self._continuation_repair
-        if not pending or not self.continuation:
+        if not self.continuation:
+            return
+        # Historical delivery evidence is context, never a live confirmation.
+        historical = self.continuation.get("delivery_receipts", {})
+        if historical:
+            operations = {self.semantic_tool(d.name): d for d in definitions}
+            if "inspect_atom_structure" in operations:
+                from open_agent_world.plugin_api.tool_execution import execute_tool
+                for target, receipt in historical.items():
+                    if stopped.is_set():
+                        raise asyncio.CancelledError()
+                    if target in self.delivery_uncertainty:
+                        continue
+                    observed = _payload((await execute_tool(lambda: invoke(operations["inspect_atom_structure"].capability_id, {"target": target}))).response)
+                    if not isinstance(observed, Mapping):
+                        continue
+                    revision = receipt.get("revision")
+                    row = {"target": target, "historical_revision": revision, "observed_revision": observed.get("revision"),
+                           "source": "native live inspect", "revision_match": type(revision) is int and type(observed.get("revision")) is int
+                           and observed["revision"] == revision and not observed.get("error") and observed.get("ok") is not False}
+                    self.continuation.setdefault("delivery_reconciliation", {})[target] = row
+                    if row["revision_match"] and self.imports.get(target) == revision:
+                        self.confirmed[target] = revision
+                        self.delivery_receipts[target] = {**deepcopy(receipt), "continuation_source_run_id": self.continuation["source_run_id"],
+                            "confirmation": {"revision_match": True, "scope": "Live revision reconfirmed; historical file/checker evidence is not fresh validation."}}
+        if not pending:
             return
         self._continuation_repair = None
         history = self.continuation
@@ -428,7 +574,6 @@ class RunEvidence:
             history["repair_state"] = "current read/result capabilities required; saved source not restored"
             return
         from open_agent_world.plugin_api.tool_execution import execute_tool
-        import asyncio
         async def native(name, args):
             if stopped.is_set():
                 raise asyncio.CancelledError()
@@ -495,9 +640,44 @@ class RunEvidence:
             return "run_modelling_step"
         return self.tool_semantics.get(name, name)
 
+    async def inspect_initial_sandbox(self, definitions, invoke, stopped):
+        """Observe a uniquely bound Sandbox through the existing authorized Run API."""
+        from types import SimpleNamespace
+        from uuid import uuid4
+        from open_agent_world.plugin_api.tool_execution import execute_tool, tool_payload
+        choices = []
+        for definition in definitions:
+            if self.semantic_tool(definition.name) != "inspect_sandbox":
+                continue
+            field = (definition.input_schema or {}).get("properties", {}).get("sandbox", {})
+            targets = field.get("enum", [])
+            if len(targets) == 1 and isinstance(targets[0], str):
+                choices.append((definition, targets[0]))
+        # Never choose the first of multiple graph targets or invent a reference.
+        if len(choices) != 1 or stopped.is_set():
+            return
+        definition, sandbox = choices[0]
+        if sandbox in self.actions.sandbox_states:
+            return
+        args = {"sandbox": sandbox}
+        props = (definition.input_schema or {}).get("properties", {})
+        if "history_limit" in props:
+            args["history_limit"] = 0
+        context = SimpleNamespace(function_call_id="host-sandbox:" + uuid4().hex)
+        outcome = await execute_tool(lambda: invoke(definition.capability_id, args))
+        response = outcome.response
+        await self.tool_callbacks("structure_builder")["after_tool_callback"](
+            SimpleNamespace(name=definition.name), args, context, response)
+        payload = tool_payload(response) or {}
+        self.notice("structure_builder", "Observed authorized Sandbox state before modelling",
+                    workflow_event="sandbox_state_observed", source="host native invocation",
+                    sandbox=sandbox, state=payload.get("state"), task_workspace=payload.get("task_workspace"),
+                    error=response.get("error") if isinstance(response, dict) else None)
+
     def latest_experiment(self):
         return max((item for item in self.scripts.values() if item.phase == "executed"
-                    and item.execution_sequence > self.workflow.anchor),
+                    and item.execution_sequence > self.workflow.anchor
+                    and self.execution_receipts.get(item.execution_sequence, {}).get("purpose") != "supporting_check"),
                    key=lambda item: item.execution_sequence, default=None)
 
     def current_experiment(self, *, compact=False):
@@ -512,6 +692,8 @@ class RunEvidence:
                 "command_id": item.command_id, "sandbox": item.sandbox, "script_path": item.path,
                 "script_version": item.version, "exit_code": item.exit_code,
                 "execution_inputs": dict(self.last_execution_inputs.get((item.sandbox, item.path), {})),
+                "execution_result": self.execution_observations.get((item.sandbox, item.path), "")[-1600:],
+                "result_reference": (self.measurement_reference(item.execution_sequence) if self.measurement_reference(item.execution_sequence).get("invocation_id") else _command_result_reference(item.sandbox, item.command_id)),
                 "measurements": self.measurement_summary(item.execution_sequence) if compact else deepcopy(self.measurement_reports.get(item.execution_sequence)),
                 "measurement_issues": deepcopy(self.measurement_issues.get(item.execution_sequence, [])),
                 "native_measurement_reference": self.measurement_reference(item.execution_sequence),
@@ -539,12 +721,106 @@ class RunEvidence:
         result["saved_metadata_keys"] = [k for k in metadata if k not in result["metadata"]]
         return result
 
-    def measurement_reference(self, sequence):
-        if self._reference_cache is not None and sequence in self._reference_cache:
+    def artifact_input_feedback(self, sandbox, missing, script_path=None):
+        available = [row["path"] for row in self.saved_file_receipts() if row["sandbox"] == sandbox]
+        latest = None if script_path else self.latest_experiment()
+        if latest is not None and latest.sandbox == sandbox:
+            script_path = latest.path
+        return {"sandbox": sandbox, "missing_input_paths": list(missing)[:8],
+                "available_input_paths": sorted(available)[:16],
+                **({"latest_producer_script": script_path} if script_path else {}),
+                "input_recovery": (
+                    "These paths lack native file receipts, not necessarily files. Use read_sandbox_file "
+                    "with this exact sandbox and missing path; a small successful text window is sufficient for a file receipt (not scientific acceptance). The byte guard still checks the file. Then call "
+                    "resume_modelling_step with the retained IDs and no input changes. The native input guard "
+                    "will still verify the actual bytes before execution. If a path is wrong, correct "
+                    "corrections.input_artifacts=[{path: ...}]. An explicit list, including [], replaces planned "
+                    "input_paths for this action; omission or null inherits them. Remove a dependency only if "
+                    "the script does not need it. Do not resend unchanged corrections while receipts are missing. "
+                    "If the file does not exist, the consumer remains unexecuted; select the producer via refine first. "
+                    "Directory listing alone is not a file receipt; ordinary JSON needs no scientific artifact registration.")}
+
+    def saved_file_receipts(self):
+        """Project existing native file evidence; no new file or publication store."""
+        paths = set(self.artifact_handoffs) | set(self.scripts)
+        for receipt in self.execution_receipts.values():
+            paths.update((receipt["sandbox"], row["path"]) for row in receipt.get("saved_outputs", []) if row.get("path"))
+        logs = getattr(self.trace, "invocations", None)
+        for row in logs.records("tools").values() if logs else []:
+            args = row.get("effective_arguments", row.get("arguments", {}))
+            if (row.get("state") == "returned" and isinstance(args, Mapping)
+                    and isinstance(args.get("sandbox"), str) and isinstance(args.get("path"), str)
+                    and self.semantic_tool(row.get("name", "")) in {"read_sandbox_file", "write_sandbox_text_file"}):
+                paths.add((args["sandbox"], args["path"]))
+        projected = []
+        window = getattr(self.trace, "context_windows", {}).get(self._context_role)
+        native_rows = logs.records("tools") if logs else {}
+        for box, path in sorted(paths):
+            receipt = self.input_receipt(box, path)
+            if receipt is None:
+                continue
+            saved = {"sandbox": box, **{key: deepcopy(value) for key, value in receipt.items()
+                if key in {"path", "source", "version_id", "artifact_id", "source_version", "command_id", "execution_sequence"}}}
+            # File evidence handed to another role uses the same explicit,
+            # scoped native reference issuance as measurement evidence.
+            identity = receipt.get("read_invocation_id") or receipt.get("write_invocation_id")
+            row = native_rows.get(identity)
+            if window is not None and row:
+                reference = window.issue_reference(identity, source_role=row["role"])
+                if reference:
+                    result = row.get("response") or {}
+                    field = next((k for k in ("text", "content", "data_base64") if isinstance(result.get(k), str)), None)
+                    saved["result_reference"] = {**reference, "reader": "read_tool_result",
+                        "pointer": "/" + field if field else ""}
+                    if field:
+                        saved["observed_file_window"] = {"offset": result.get("offset", 0),
+                            "returned_chars": len(result[field]), "next_offset": result.get("next_offset"),
+                            "scope": "Only this observed window is archived; unread file bytes require read_sandbox_file."}
+            projected.append(saved)
+        return projected
+
+    @staticmethod
+    def _measurement_pointers(row, receipt):
+        response = row.get("response")
+        if not isinstance(response, dict):
+            return {}
+        def stdout_pointer(value, pointer=""):
+            if not isinstance(value, dict):
+                return None
+            if isinstance(value.get("stdout"), str) and value.get("command_id") == receipt.get("command_id"):
+                return pointer + "/stdout"
+            for key, child in value.items():
+                segment = key.replace("~", "~0").replace("/", "~1")
+                found = stdout_pointer(child, pointer + "/" + segment)
+                if found:
+                    return found
+            return None
+
+        pointer = stdout_pointer(response)
+        if pointer is None:
+            return {}
+        value = response
+        for segment in pointer.strip("/").split("/")[:-1]:
+            value = value[segment.replace("~1", "/").replace("~0", "~")]
+        result = {"pointer": pointer, "stdout_pointer": pointer, "stdout_chars": len(value["stdout"])}
+        if isinstance(value.get("stderr"), str):
+            result.update(stderr_pointer=pointer.rsplit("/", 1)[0] + "/stderr", stderr_chars=len(value["stderr"]))
+        if "exit_code" in value:
+            result["exit_code"] = value["exit_code"]
+        measured = response.get("measurements")
+        if isinstance(measured, dict):
+            key = "values" if "values" in measured else "measurements"
+            if isinstance(measured.get(key), dict):
+                result["values_pointer"] = "/measurements/" + key
+        return result
+
+    def measurement_reference(self, sequence, *, role=None):
+        role = self._context_role if role is None else role
+        if role == self._context_role and self._reference_cache is not None and sequence in self._reference_cache:
             return deepcopy(self._reference_cache[sequence])
         receipt = self.execution_receipts.get(sequence, {})
         logs = getattr(self.trace, "invocations", None)
-        window = getattr(self.trace, "context_windows", {}).get(self._context_role)
+        window = getattr(self.trace, "context_windows", {}).get(role)
         if logs is not None and window is not None:
             matches = [row for row in logs.records("tools").values()
                        if row.get("call_id") == receipt.get("archive_call_id", receipt.get("call_id")) and row.get("role") == receipt.get("role")
@@ -553,22 +829,34 @@ class RunEvidence:
                 row = matches[0]
                 reference = window.issue_reference(row["id"], source_role=receipt["role"])
                 if reference:
-                    def stdout_path(value, pointer=""):
-                        if not isinstance(value, dict):
-                            return None
-                        if isinstance(value.get("stdout"), str) and value.get("command_id") == receipt.get("command_id"):
-                            return pointer + "/stdout"
-                        for key, child in value.items():
-                            found = stdout_path(child, pointer + "/" + key.replace("~", "~0").replace("/", "~1"))
-                            if found:
-                                return found
-                        return None
-                    pointer = stdout_path(row.get("response"))
-                    if pointer:
-                        return {**reference, "pointer": pointer, "execution_sequence": sequence,
-                                "reader": "read_tool_result", "source": "native tool invocation stdout"}
+                    pointers = self._measurement_pointers(row, receipt)
+                    if pointers:
+                        return {**reference, **pointers, "execution_sequence": sequence,
+                                "reader": "read_tool_result", "source": "native tool invocation"}
         return {"execution_sequence": sequence, "availability": "unavailable",
                 "source": "native tool invocation stdout", "reason": "No complete scoped native invocation has been archived yet"}
+
+    def confirmed_deliveries(self):
+        result = []
+        for target, receipt in self.delivery_receipts.items():
+            revision = receipt["revision"]
+            if self.imports.get(target) != revision or self.confirmed.get(target) != revision:
+                continue
+            row = deepcopy(receipt)
+            sequence = row.pop("execution_sequence", None)
+            measured = self.measurement_reports.get(sequence)
+            if measured:
+                summary = self._project_measurements(measured)
+                reference = self.measurement_reference(sequence)
+                row["candidate_evidence"] = {
+                    "values": summary["values"], "saved_data_keys": summary["saved_data_keys"],
+                    "saved_report_file": summary["metadata"].get("oaw_report_file"),
+                    "result_reference": reference,
+                }
+                if "candidate_comparison" in summary["saved_data_keys"] and reference.get("values_pointer"):
+                    row["candidate_evidence"]["comparison_pointer"] = reference["values_pointer"] + "/candidate_comparison"
+            result.append(row)
+        return result
 
     def relevant_measurements(self):
         """Rank dependencies and current checks before recency."""
@@ -678,6 +966,8 @@ class RunEvidence:
                 "reasoning_tokens": self.reasoning_tokens}
 
     def _output_recovery_key(self, role):
+        if role == "planner" and self.workflow.requires_plan_result:
+            return (role, self.workflow.plan_revision, self.workflow.planner_purpose())
         if not self.actions.enabled(self, role):
             return (role,)
         if self.actions.preparation_tool:
@@ -685,7 +975,10 @@ class RunEvidence:
         # Refining a target, reading results or redelegating cannot create a
         # new allowance. A finished native experiment, new Skill output or
         # completed checkpoint can.
-        return (role, self.workflow.current, self.execution_sequence, len(self.artifact_handoffs))
+        latest = self.latest_experiment()
+        assessed = latest is not None and (latest.execution_sequence, self.workflow.plan_revision) in self.experiment_records
+        return (role, self.workflow.current, self.workflow.plan_revision, self.execution_sequence, assessed,
+                len(self.artifact_handoffs), tuple(sorted(self.confirmed.items())))
 
     def output_recovery_used(self, role):
         return self._output_recovery_key(role) in self._output_recovery_keys
@@ -805,23 +1098,16 @@ class RunEvidence:
             for sequence, receipt in self.execution_receipts.items():
                 identity = f"tool-call:{receipt.get('run_attempt', 0)}:{receipt['role']}:{receipt.get('archive_call_id', receipt['call_id'])}"
                 row = native_rows.get(identity)
-                response = row.get("response") if row else None
-                pointer = ("/stdout" if isinstance(response, dict) and "stdout" in response
-                           and response.get("command_id") == receipt.get("command_id") else
-                           "/execution/stdout" if isinstance(response, dict) and isinstance(response.get("execution"), dict)
-                           and "stdout" in response["execution"] and response["execution"].get("command_id") == receipt.get("command_id") else
-                           "/result/stdout" if isinstance(response, dict) and isinstance(response.get("result"), dict)
-                           and "stdout" in response["result"] and response["result"].get("command_id") == receipt.get("command_id") else None)
-                if identity in issued and pointer:
-                    self._reference_cache[sequence] = {**issued[identity], "pointer": pointer,
-                        "execution_sequence": sequence, "reader": "read_tool_result", "source": "native tool invocation stdout"}
-        for rejection in self._rejected_actions.values():
-            if rejection["role"] == role:
-                rejection["feedback_offered"] = True
+                pointers = self._measurement_pointers(row, receipt) if row else {}
+                if identity in issued and pointers:
+                    self._reference_cache[sequence] = {**issued[identity], **pointers,
+                        "execution_sequence": sequence, "reader": "read_tool_result", "source": "native tool invocation"}
         if role == "planner" and self.workflow.repeated_plan_rejections >= PLAN_REJECTION_LIMIT:
             fields = ", ".join(item["field"] for item in self.workflow.plan_issues)
             self.stop(f"Planner repeated the same unresolved plan issue {PLAN_REJECTION_LIMIT} times; invalid fields: {fields}")
-        if self.block_reason is not None:
+        terminal = self.__dict__.get("_terminal_protocol_issue")
+        closing = (role == "atom_sculptor" and terminal and terminal["progress"] == self.protocol_progress())
+        if self.block_reason is not None and not closing:
             self.stop(self.block_reason)
         if (self.limits.max_run_seconds is not None
                 and time.monotonic() - self.started >= self.limits.max_run_seconds):
@@ -835,11 +1121,18 @@ class RunEvidence:
         if config is not None:
             role_limit = (self.limits.coordinator_output_tokens if role == "atom_sculptor" and not self.direct_builder
                           else self.limits.specialist_output_tokens)
-            configured = getattr(config, "max_output_tokens", None)
-            ceilings = [v for v in (configured, output_limit, role_limit) if v is not None]
-            config.max_output_tokens = min(ceilings) if ceilings else None
+            from open_agent_world.plugin_api.model_runtime import apply_adk_output_limit
+            apply_adk_output_limit(request, output_limit, role_limit)
+        from .tool_catalog import capture_catalog
+        dispatch = capture_catalog(self, role, request)
         self.workflow.prepare_request(role, request, self)
         self.actions.prepare(self, role, request, bindings)
+        if dispatch is not None:
+            # ADK dispatches from the original request, not the outbound copy.
+            # Keep the native registry aligned with the stable declarations;
+            # phase and live authorization checks still run before invocation.
+            request.tools_dict.clear()
+            request.tools_dict.update(dispatch)
         # This is host evidence, never a replacement for an historical call.
         # The original user input travels independently of a coordinator's paraphrase.
         if bindings is not None and isinstance(getattr(request, "contents", None), list):
@@ -854,6 +1147,18 @@ class RunEvidence:
                 "authorized_tools": self.tool_semantics,
                 "sandbox_python_environments": self.sandbox_environments,
             }
+            if role == "structure_builder":
+                from .actions import BUILDER_NATIVE_TOOLS
+                static["authorized_tools"] = {name: operation for name, operation in self.tool_semantics.items()
+                                              if operation in BUILDER_NATIVE_TOOLS}
+            if (role == "atom_sculptor" and self.workflow.required and self.workflow.plan is None
+                    and self.continuation is None):
+                from .operation_request import operation_parameter_fields
+                static["typed_operation_parameters"] = operation_parameter_fields()
+            if role == "structure_builder" and self.workflow.routed_operation is not None:
+                from .runtime import STRUCTURED_REQUEST_INSTRUCTION
+                static["routed_operation"] = self.workflow.routed_operation
+                static["typed_operation_instructions"] = STRUCTURED_REQUEST_INSTRUCTION
             if not self.direct_builder:
                 requirements = self.workflow.requirements()
                 visible_plan = [self.workflow.plan[self.workflow.index]] if role == "structure_builder" and self.workflow.plan and self.workflow.index < len(self.workflow.plan) else self.workflow.plan
@@ -883,9 +1188,15 @@ class RunEvidence:
                     "missing_tools": self.workflow.missing_tools,
                     "requirements": requirements,
                 }
+                outside = self.workflow.quoted_requirements.keys() - {r["id"] for r in requirements}
+                if outside:
+                    static["modelling_plan_context"]["original_clauses_outside_plan"] = [
+                        self.workflow.quoted_requirements[key] for key in sorted(outside)]
+                if self.workflow.current == "complete" and (acceptance := self.workflow.scientific_acceptance()):
+                    static["modelling_plan_context"]["scientific_acceptance"] = acceptance
                 if role == "structure_builder":
                     static["modelling_plan_context"]["current_action_source"] = "working_decision.current_subtask in HOST RUN EVIDENCE; the stage goal is not the next action's required output."
-                    static["modelling_plan_context"]["check_text_source"] = "requirements: each id maps to a Planner-proposed interpretation of the original request, not a direct user quotation. plan.check_ids and acceptance_checks reference these IDs; method_checks are optional diagnostics, not acceptance IDs."
+                    static["modelling_plan_context"]["check_text_source"] = "requirements: each id maps to the committed check. Exact source clauses are retained through review. plan.check_ids and acceptance_checks reference these IDs; method_checks are optional diagnostics, not acceptance IDs."
             if role == "structure_builder":
                 from .measurements import measurement_contract
                 # Report-only graphs may have no authorized Skill reader. Keep
@@ -902,7 +1213,7 @@ class RunEvidence:
                         {k: row[k][:800] if isinstance(row[k], str) else row[k]
                          for k in ("plan_revision", "reason", "stage", "execution_sequence", "script_path", "script_version") if k in row}
                         for row in self.workflow.review_history]
-            static["authorized_tools_scope"] = "Graph-native authorization map, not the currently callable list; composite tools are separate. Use this request's actual tool declarations. Document delivery tools open after the build checkpoint completes."
+            static["authorized_tools_scope"] = "Role-scoped native authorization map, not the currently callable list; composite tools are separate. Use this request's actual tool declarations. Document delivery tools open after the build checkpoint completes."
             static_text = ("HOST STABLE CONTEXT (not a tool invocation). Committed request, resources "
                            "and plan; one current copy in working history, retained unchanged until "
                            "its facts change. Each API request still includes this frame. "
@@ -929,13 +1240,16 @@ class RunEvidence:
                 "file_receipt_issues": list(self.receipt_issues.values())[-4:],
                 "output_limit_recoveries": self.output_recoveries,
                 "output_budget": {"selected_model_limit": output_limit,
+                    "coordinator_limit": self.limits.coordinator_output_tokens,
                     "specialist_limit": self.limits.specialist_output_tokens,
                     "recovered_action_limit": self.limits.recovered_action_output_tokens,
                     "effective_request_limit": getattr(config, "max_output_tokens", None)},
                 "modelling_workflow": view,
                 "execution_steps": self.steps.snapshot(),
                 "current_experiment": self.current_experiment(compact=True), "correction_feedback": self.correction_feedback,
-                "execution_action": self.actions.snapshot(),
+                "execution_action": {**self.actions.snapshot(),
+                    "initial_plan_required": self.workflow.required and self.workflow.plan is None,
+                    "required_previous_assessment": self.working_decision()["current_subtask"]["required_previous_assessment"]},
                 "time_budget": self.time_budget(),
                 "experiment_observations": [{k: row[k][:400] if isinstance(row[k], str) else row[k]
                     for k in ("execution_sequence", "outcome", "next_step", "plan_revision") if k in row}
@@ -944,10 +1258,33 @@ class RunEvidence:
                 "working_decision": self.working_decision(),
                 "requirement_coverage": self.workflow.requirement_coverage(self),
             }
+            if role == "atom_sculptor":
+                deliveries = self.confirmed_deliveries()
+                if deliveries:
+                    snapshot["confirmed_deliveries"] = deliveries
+                if self.workflow.current == "complete":
+                    snapshot["saved_workspace_files"] = self.saved_file_receipts()
             snapshot["output_budget"].update(self.output_budget())
             if snapshot["correction_feedback"]:
                 snapshot["correction_feedback"] = {k: v for k,v in snapshot["correction_feedback"].items()
                                                    if k != "current_experiment"}
+            # Use native request accounting for the protected working set. A
+            # full saved source must not crowd out an explicit retrieval or
+            # leave no room for the existing compaction checkpoint.
+            if window is not None and window.budget.known and snapshot.get("current_saved_source"):
+                from backend.agents.request_window import input_capacity, request_usage
+                def working_request():
+                    frames = [bindings.types.Content(role="user", parts=[bindings.types.Part.from_text(text=value)])
+                              for value in (static_text, json.dumps(snapshot, ensure_ascii=False))]
+                    return request.model_copy(update={"contents": [*request.contents[:1], *window.retrieval_context(request), *frames]})
+                projected = working_request()
+                capacity = input_capacity(projected, window.budget)
+                current = snapshot["current_saved_source"]
+                identity = (role, current["sandbox"], current["path"], current["version"], capacity)
+                if (identity in self._excerpt_source_versions or capacity is not None and
+                        request_usage(projected)["estimated_input_tokens"] > min(capacity, window.budget.input)):
+                    self._excerpt_source_versions.add(identity)
+                    snapshot["current_saved_source"] = self._current_source_head(role, limit=800)
             text = ("HOST RUN EVIDENCE (not a tool invocation). Current receipts and state; "
                     "the stable frame retains the request and plan. Tool declarations specify "
                     "what is callable now. Advisory signals do not replace model decisions.\n" + json.dumps(snapshot, ensure_ascii=False))
@@ -967,7 +1304,7 @@ class RunEvidence:
             request.contents.append(bindings.types.Content(
                 role="user", parts=[bindings.types.Part.from_text(text=text)]))
 
-    def _current_source_head(self, role: str, limit: int = 800) -> dict[str, Any] | None:
+    def _current_source_head(self, role: str, limit: int | None = None) -> dict[str, Any] | None:
         """Expose the newest saved script's head so native exact edits are possible
         without a model turn spent re-reading the file. Native exact text matching stays authoritative."""
         if (role != "structure_builder" and not (self.direct_builder and role == "atom_sculptor")) or not self.scripts:
@@ -1059,6 +1396,8 @@ class RunEvidence:
             if rejected is not None:
                 self.record_rejection(role, getattr(tool, "name", name), args, rejected)
                 return rejected
+            if self.__dict__.get("_host_handoff_calls", {}).get(getattr(tool_context, "function_call_id", None)) == (role, args.get("result")):
+                return None  # Only this host-generated native finish bypasses protocol validation.
             if name == "finish_task" and role == "planner" and set(args) - {"result"}:
                 self.workflow.plan_issues = [{"field": "finish_task.result." + key,
                     "message": "Place plan fields inside result, not beside it."} for key in sorted(set(args) - {"result"})]
@@ -1066,18 +1405,65 @@ class RunEvidence:
                 return {"ok": False, "error": {"code": "plan_arguments", "kind": "argument_validation",
                     "message": "finish_task accepts only result. Place assumptions inside result.assumptions, alongside status/delivery/stages.",
                     "fields": sorted(set(args) - {"result"}), "retry_tool": "finish_task"}}
-            from .execution_steps import workflow_argument_error
-            rejected_arguments = workflow_argument_error(name, args)
+            from .execution_steps import workflow_argument_error, normalize_repair_arguments
+            moves, conflict = normalize_repair_arguments(name, args, evidence=self)
+            if conflict:
+                self.record_rejection(role, name, args, conflict)
+                return conflict
+            if moves:
+                normalized_calls[getattr(tool_context, "function_call_id", None)] = {"moved_fields": moves}
+            rejected_arguments = workflow_argument_error(name, args, evidence=self)
             if rejected_arguments:
+                if "requirement_updates" in moves:
+                    error = rejected_arguments["error"]
+                    error["remove_fields"] = ["requirement_updates"]
+                    error["retry_arguments"] = deepcopy(args)
+                    error["message"] += " Omit requirement_updates on retry; it was ignored and no classification was recorded. Supply the listed missing fields; do not switch to refine to repair this call."
                 self.record_rejection(role, name, args, rejected_arguments)
                 return rejected_arguments
-            if name in {"read_tool_result", "read_modelling_source"}:
+            if name == "read_tool_result":
+                invocation = args.get("invocation_id")
+                if isinstance(invocation, str) and invocation:
+                    matches = [seq for seq, row in self.execution_receipts.items()
+                               if row.get("command_id") == invocation]
+                    if len(matches) == 1:
+                        reference = self.measurement_reference(matches[0], role=role)
+                        if reference.get("invocation_id"):
+                            pointer = reference["pointer"]
+                            requested = args.get("pointer", "")
+                            prefix = "/oaw_measurements/values"
+                            if reference.get("values_pointer") and isinstance(requested, str) and (
+                                    requested == prefix or requested.startswith(prefix + "/")):
+                                pointer = reference["values_pointer"] + requested[len(prefix):]
+                            elif requested == "/stderr":
+                                pointer = reference["pointer"].removesuffix("/stdout") + "/stderr"
+                            elif args.get("section") == "arguments" or requested not in ("", "/stdout"):
+                                pointer = requested
+                            retry = {**args, "invocation_id": reference["invocation_id"], "pointer": pointer}
+                            return {"ok": False, "error": {"code": "tool_result_reference",
+                                "kind": "argument_validation", "command_dispatched": False,
+                                "message": "This is a Sandbox command ID. Retry with the issued archive invocation ID and pointer.",
+                                "retry_arguments": retry}}
                 return None  # Scoped native reader validates Run/role/reference.
+            if name == "read_modelling_source":
+                return None
             from .execution_steps import STEP_TOOL_MODES, normalize_step_arguments
             actual_name = getattr(tool, "name", "")
             normalized = normalize_step_arguments(actual_name, args)
-            blocked = self.workflow.before_tool(role, name, args, self)
+            verified = self._verified_execution_inputs.get(getattr(tool_context, "function_call_id", None))
+            blocked = self.workflow.before_tool(role, name, args, self,
+                input_paths=[a["path"] for a in verified["input_artifacts"]] if verified is not None else None)
             if blocked is not None:
+                if name == "finish_task" and role in {"structure_builder", "planner"} and isinstance(args.get("result"), (str, Mapping)):
+                    code = blocked.get("error", {}).get("code")
+                    if any(row.get("role") == role and row.get("tool") == name and row.get("code") == code
+                           and row.get("feedback_offered") and row.get("arguments") == args
+                           and row.get("plan_revision") == self.workflow.plan_revision and row.get("stage") == self.workflow.current
+                           and row.get("execution_sequence") == self.execution_sequence for row in self._rejected_actions.values()):
+                        args["result"] = self.protocol_handoff_result(role, getattr(tool_context, "function_call_id", None),
+                            {"role":role,"tool":name,"code":code,"message":blocked["error"]["message"]})
+                        self.notice(role, "Returned invalid specialist handoff through native finish_task", workflow_event="specialist_handoff_fallback", error_code=code)
+                        return None
                 if normalized:
                     blocked["normalized_arguments"] = {"ignored_fields": normalized}
                 self.steps.retain_target_rejection(self, getattr(tool, "name", name), args, blocked)
@@ -1086,7 +1472,11 @@ class RunEvidence:
             if actual_name in STEP_TOOL_MODES:
                 from .execution_steps import argument_error, fill_step_fields
                 fill_step_fields(self, args)
-                rejected = argument_error(actual_name, args)
+                if actual_name == "run_modelling_step" and self.workflow.required and self.workflow.plan is None:
+                    from .execution_steps import initial_step_schema
+                    rejected = argument_error(actual_name, args, initial_step_schema())
+                else:
+                    rejected = argument_error(actual_name, args)
                 if rejected:
                     if normalized:
                         rejected["normalized_arguments"] = {"ignored_fields": normalized}
@@ -1094,7 +1484,7 @@ class RunEvidence:
                     self.record_rejection(role, actual_name, args, rejected)
                     return rejected
                 if normalized:
-                    normalized_calls[getattr(tool_context, "function_call_id", None)] = normalized
+                    normalized_calls.setdefault(getattr(tool_context, "function_call_id", None), {})["ignored_fields"] = normalized
                 self.steps.argument_issue = None
                 self.steps.argument_failures = 0
             if name == "finish_task" and isinstance(args.get("result"), Mapping):
@@ -1112,6 +1502,12 @@ class RunEvidence:
                 exported = self.outputs.get((sandbox, posixpath.normpath(str(args.get("file_name", "")))))
                 issue = self.receipt_issues.get((sandbox, posixpath.normpath(str(args.get("file_name", "")))), {})
                 generated = any(key[0] == sandbox for key in self.scripts) or exported is not None or bool(issue)
+                build = next((row for row in self.workflow.checkpoints if row["stage"] == "build"), {})
+                selected = build.get("selected_candidate")
+                if selected and (
+                        sandbox != selected["sandbox"] or not exported
+                        or exported.get("source_version_id") != selected["version_id"]):
+                    return self.workflow.error("delivery_candidate", "Convert the independently validated version selected at build before importing.")
                 if generated and (not exported or exported["phase"] != "exported"):
                     return {"ok": False, "error": {"code": "independent_validation_required", "message":
                         "Generated output has no independent validation/conversion receipt for this file. "
@@ -1130,10 +1526,7 @@ class RunEvidence:
                     if "overwrite" not in args:
                         args["overwrite"] = True
                 running = any(key == k for group in [*self.pending.values(), *self.executions.values()] for k, _ in group)
-                if running or (item and item.unexecuted_writes >= self.limits.unexecuted_write_limit):
-                    self.denied_writes[key] = self.denied_writes.get(key, 0) + 1
-                    if self.denied_writes[key] > 1:
-                        self.stop(f"repeated overwrite without new execution evidence for {key[1]}")
+                if running:
                     return {"ok": False, "error": {
                         "code": "execution_required", "message":
                         f"{key[1]} already contains real source. " +
@@ -1204,13 +1597,36 @@ class RunEvidence:
                 return None
             normalized = normalized_calls.pop(getattr(tool_context, "function_call_id", None), None)
             if normalized and isinstance(tool_response, dict):
-                tool_response["normalized_arguments"] = {"ignored_fields": normalized}
+                tool_response["normalized_arguments"] = normalized
+                if "requirement_updates" in normalized.get("moved_fields", {}):
+                    error = tool_response.get("error")
+                    if isinstance(error, dict):
+                        error["remove_fields"] = ["requirement_updates"]
+                        error.setdefault("retry_arguments", deepcopy(args))
+                        if "Omit requirement_updates" not in error.get("message", ""):
+                            error["message"] = error.get("message", "") + " Omit requirement_updates on retry; it was ignored and no requirement or check changed."
             name = self.semantic_tool(getattr(tool, "name", ""))
             if name == "finish_task":
                 previous_revision = self.workflow.plan_revision
                 previous_review = self.workflow.review_request
                 previous_subtasks = len(self.workflow.subtask_history)
-                self.workflow.observe_finish(role, args, tool_response, evidence=self)
+                local_handoff = self.__dict__.get("_host_handoff_calls", {}).pop(getattr(tool_context, "function_call_id", None), None) == (role, args.get("result"))
+                self.workflow.observe_finish(role, args, tool_response, evidence=self, local_handoff=local_handoff)
+                if (role in {"planner", "structure_builder", "materials_project"}
+                        and (tool_response == "Task completed." or isinstance(tool_response, Mapping)
+                             and tool_response.get("result") == "Task completed.")):
+                    # ADK task mode snapshots the original FC before before_tool
+                    # normalization. Retain the actually accepted output for the
+                    # parent's native task-tool response adapter.
+                    value = args.get("result")
+                    if isinstance(value, str):
+                        try:
+                            value = json.loads(value)
+                        except (TypeError, ValueError):
+                            pass
+                    parent_call = self.__dict__.get("_delegation_ids", {}).get(role)
+                    if parent_call:
+                        self.__dict__.setdefault("_accepted_delegations", {})[parent_call] = (role, deepcopy(value))
                 if previous_subtasks != len(self.workflow.subtask_history):
                     self.correction_feedback = None
                     self.notice(role, "Measured local checkpoint returned; continue the workflow", workflow_event="modelling_subtask",
@@ -1224,10 +1640,24 @@ class RunEvidence:
                                 workflow_event="modelling_plan_review", stage=self.workflow.current,
                                 plan_revision=self.workflow.plan_revision)
             result = _payload(tool_response)
+            if (role == "planner" and name in {"write_tasks", "update_task_progress", "control_task_execution"}
+                    and result and not result.get("error") and result.get("ok") is not False):
+                self.workflow.task_board_used = True
             sandbox = str(args.get("sandbox", ""))
             call_id = str(getattr(tool_context, "function_call_id", ""))
+            if name == "wait_sandbox_operation" and args.get("operation_id"):
+                returned_id = result.get("operation_id")
+                if ((returned_id is not None or result.get("status") == "running")
+                        and returned_id != args["operation_id"]):
+                    # The native collector also rejects this response. Do not
+                    # apply a different operation's writes or consume this one.
+                    return None
             if name in {"inspect_sandbox", "start_sandbox"} and isinstance(result.get("state"), str):
                 self.actions.sandbox_states[sandbox] = result["state"]
+                self.actions.sandbox_contexts[sandbox] = {**self.actions.sandbox_contexts.get(sandbox, {}),
+                    **{key: result[key] for key in ("state", "runtime_id", "platform", "shell", "workspace",
+                       "task_workspace", "file_paths", "resources_path", "network_enabled", "shared_input_count") if key in result}}
+
             if name in {"inspect_sandbox", "start_sandbox", "install_python_packages"} and isinstance(result.get("python_environment"), dict):
                 self.sandbox_environments[sandbox] = dict(result["python_environment"])
             # Different commands in one Sandbox are different dependencies.
@@ -1266,7 +1696,10 @@ class RunEvidence:
             step = tool_response.get("step", {}) if isinstance(tool_response, Mapping) else {}
             if not isinstance(step, Mapping):
                 step = {}
-            recoverable_script = bool((name == "run_modelling_step" and step.get("command_id")) or self.executions.get(call_id) or
+            recoverable_script = bool((isinstance(error, Mapping) and error.get("code") in {
+                "unchanged_delivery_check", "unchanged_delivery_mode"} and tool_response.get("no_new_evidence")) or (name == "run_modelling_step" and step.get("command_id")) or
+                (name == "run_delivery_step" and (tool_response.get("no_new_evidence")
+                 or isinstance(tool_response.get("execution"), Mapping) and tool_response["execution"].get("command_id"))) or self.executions.get(call_id) or
                 (name == "wait_sandbox_operation" and self.pending.get(str(args.get("operation_id", "")))))
             parameter_error = isinstance(error, Mapping) and error.get("kind") == "argument_validation"
             host_rejection = isinstance(error, Mapping) and error.get("kind") in {
@@ -1285,21 +1718,27 @@ class RunEvidence:
                     "message": str(error.get("message", error) if isinstance(error, Mapping) else error)[:1600],
                     "command_dispatched": error.get("command_dispatched") if isinstance(error, Mapping) else None,
                     "current_experiment": self.current_experiment(), "call_id": call_id}
+                if isinstance(error, Mapping):
+                    for field in ("required_fields", "missing_fields", "retry_arguments", "remove_fields"):
+                        if field in error:
+                            self.correction_feedback[field] = deepcopy(error[field])
+                if isinstance(error, Mapping) and error.get("recovery"):
+                    self.correction_feedback["recovery"] = deepcopy(error["recovery"])
                 if read_dependency is not None:
                     self.correction_feedback["read_dependency"] = read_dependency
                 if host_rejection:
                     self.correction_feedback.update({k: deepcopy(error[k]) for k in
-                        ("field", "expected_script_path", "actual_script_path", "issues") if k in error})
+                        ("field", "expected_script_path", "actual_script_path", "issues", "actual_file", "structure_path", "sandbox", "correction", "flag_sources", "recorded_outcome", "execution_sequence") if k in error})
                 if host_rejection and isinstance(error, dict):
                     action = ("Collect native execution receipts without replaying unknown commands." if kind == "execution_unknown"
-                              else "Return finish_task status=needs_plan_review with this execution and the measured contradiction." if kind == "plan_review"
+                              else "Return finish_task result with status=needs_plan_review and reason describing the measured contradiction; retain this execution." if kind == "plan_review"
                               else "Return finish_task status=blocked with saved artifacts and unmet checks." if kind == "workflow_blocked"
                               else "Align the listed receipt/fields with host state, then take the next bounded action. "
                                 "Recorded assessments are reused by modelling tools; omit previous_assessment after observe. "
                                 "Do not change the scientific plan to repair a protocol rejection.")
                     recovery = error.setdefault("recovery", {})
                     recovery["current_experiment"] = self.current_experiment()
-                    recovery.setdefault("next_action", action)
+                    recovery.setdefault("next_action", str(error.get("message")) if error.get("code") == "delivery_arguments" else action)
             elif tool_response and isinstance(tool_response, Mapping) and tool_response.get("ok") is not False:
                 feedback = self.correction_feedback
                 prior_read = feedback.get("read_dependency") if feedback else None
@@ -1315,14 +1754,19 @@ class RunEvidence:
                 if name not in READ_DEPENDENCIES or resolved_read:
                     self.correction_feedback = None
             if parameter_error and name == "run_modelling_step":
-                self.steps.argument_failures += 1
-                self.steps.argument_issue = dict(error)
+                identity = (getattr(tool, "name", name), args.get("sandbox"),
+                            posixpath.normpath(args["script_path"]) if isinstance(args.get("script_path"), str)
+                            else repr(args.get("script_path")),
+                            self.workflow.plan_revision, tuple(sorted(error.get("fields", []))))
+                previous = self.steps.argument_issue or {}
+                self.steps.argument_failures = (self.steps.argument_failures + 1
+                    if previous.get("failure_identity") == identity else 1)
+                self.steps.argument_issue = {**dict(error), "failure_identity": identity}
                 self.notice(role, "Modelling argument rejected; no native work dispatched",
                     workflow_event="modelling_argument_error", **self.steps.argument_issue,
                     attempts=self.steps.argument_failures)
-                if self.steps.argument_failures >= self.limits.repeated_error_limit:
-                    self.block_reason = (f"Model could not submit complete modelling tool arguments after {self.steps.argument_failures} attempts; "
-                        f"missing/invalid fields: {', '.join(error.get('fields', []))}. This is an argument error, not a script or dependency failure")
+                # record_rejection owns the single feedback-confirmed recovery
+                # window and native specialist handoff for all protocol errors.
             elif name == "run_modelling_step" and result.get("step"):
                 self.steps.argument_failures = 0
                 self.steps.argument_issue = None
@@ -1344,8 +1788,8 @@ class RunEvidence:
             written = result.get("written")
             if name == "write_sandbox_text_file" and isinstance(written, int) and written > 0:
                 path = posixpath.normpath(str(args.get("path", "")))
-                if (sandbox, path) in self.outputs:
-                    self._invalidate_file(sandbox, path, "file_written")
+                self._invalidate_file(sandbox, path, "file_written")
+                self.artifact_handoffs.pop((sandbox, path), None)
                 if path.endswith(".py"):
                     key = (sandbox, path)
                     previous = self.scripts.get(key)
@@ -1372,9 +1816,16 @@ class RunEvidence:
                         self.script_sources.pop(key, None)
                     self.notice(role, f"Script saved · {path}; execution not yet verified",
                                 stage="written", path=path, sandbox=sandbox, version=item.version, call_id=call_id)
-                    if item.unexecuted_writes >= self.limits.unexecuted_write_limit:
-                        self.notice(role, f"Execution needed · {path} has been written repeatedly without execution",
-                                    stage="execution_required", path=path)
+            # Apply writes before interpreting this same command's receipts.
+            # A waited Skill may both save a file and vouch for that new file.
+            if name in {"execute_command", "run_skill_script", "wait_sandbox_operation"}:
+                for saved in result.get("saved_outputs", ()):
+                    saved_path = saved.get("path")
+                    if isinstance(saved_path, str):
+                        path = posixpath.normpath(saved_path)
+                        if not self._reuse_file_validation(sandbox, path, saved):
+                            self._invalidate_file(sandbox, path, "native_command_output")
+                        self.artifact_handoffs.pop((sandbox, path), None)
             skill_args = args if name == "run_skill_script" else None
             if name == "wait_sandbox_operation":
                 skill_args = self.skill_operations.get(str(args.get("operation_id", "")))
@@ -1436,7 +1887,9 @@ class RunEvidence:
                         "run_attempt": getattr(self.trace, "run_attempt", 0), "command_id": item.command_id,
                         "sandbox": item.sandbox, "script_path": item.path, "source_version": version,
                         "plan_revision": self.workflow.plan_revision, "stage": self.workflow.current,
-                        "stderr": str(result.get("stderr", "")), "stdout": str(result.get("stdout", ""))}
+                        "stderr": str(result.get("stderr", "")), "stdout": str(result.get("stdout", "")),
+                        "saved_outputs": deepcopy(result.get("saved_outputs", [])),
+                        "timed_out": bool(result.get("timed_out")), "cancelled": bool(result.get("cancelled"))}
                     self.execution_observations[key] = str(result.get("stdout", ""))[:1500]
                     if result.get("stderr"):
                         self.execution_observations[key] += "\nSTDERR:\n" + str(result["stderr"])[:1500]
@@ -1455,12 +1908,29 @@ class RunEvidence:
                                 "message": "Unknown HOST requirement IDs: " + ", ".join(unknown_checks),
                                 "next_action": "Use stable IDs from HOST requirements; never invent an ID."})
                             measured = None
+                    previous_candidate = max((seq for seq, report in self.measurement_reports.items()
+                        if seq > self.workflow.anchor and report.get("kind") == "candidate"
+                        and self.execution_receipts.get(seq, {}).get("sandbox") == sandbox), default=None)
+                    pending_action = self.workflow.pending_experiment or {}
+                    supporting = (not self.steps.active and previous_candidate is not None and measured is None
+                        and item.path != self.execution_receipts[previous_candidate]["script_path"]
+                        and pending_action.get("artifact") != item.path)
+                    self.execution_receipts[item.execution_sequence]["purpose"] = "supporting_check" if supporting else "experiment"
                     if measured:
                         self.measurement_reports[item.execution_sequence] = deepcopy(measured)
+                        retained = {row["path"]: row for row in result.get("saved_outputs", ())
+                                    if row.get("version_id") and row.get("content_digest")}
                         for artifact in measured.get("artifacts", []):
+                            version_receipt = retained.get(artifact["path"])
+                            if version_receipt is None:
+                                prior = self.artifact_handoffs.get((item.sandbox, artifact["path"]), {})
+                                version_receipt = {k: prior[k] for k in ("version_id", "content_digest") if k in prior}
+                            if not self._reuse_file_validation(item.sandbox, artifact["path"], version_receipt):
+                                self._invalidate_file(item.sandbox, artifact["path"], "new_candidate_binding")
                             self.artifact_handoffs[(item.sandbox, artifact["path"])] = {**deepcopy(artifact),
                                 "sandbox": item.sandbox, "command_id": item.command_id,
                                 "producer_script_version": item.version, "execution_sequence": item.execution_sequence,
+                                **{k: version_receipt[k] for k in ("version_id", "content_digest") if k in version_receipt},
                                 "plan_revision": self.workflow.plan_revision,
                                 "source": "native stdout report; file bytes are checked before consumption; independent validation still required",
                                 "candidate_eligible": measured.get("kind") == "candidate" and not constraint_failures(measured)}
@@ -1478,9 +1948,9 @@ class RunEvidence:
                         self.measurement_issues.setdefault(item.execution_sequence, []).append(issue)
                     if metric is not None:
                         self.measured_objectives[item.execution_sequence] = metric
-                    self.workflow.observe_execution(self, item)
+                    if not supporting:
+                        self.workflow.observe_execution(self, item)
                     item.unexecuted_writes = 0
-                    self.denied_writes.pop(key, None)
                     self.notice(role, f"Script executed · {item.path} · exit_code={item.exit_code}; validation still required",
                                 stage="executed", script_version=version, command_id=operation,
                                 path=item.path, exit_code=item.exit_code, call_id=call_id)
@@ -1505,6 +1975,8 @@ class RunEvidence:
                 same_revision = result.get("revision") == self.imports[target]
                 expected_count = detail.get("summary", {}).get("atom_count")
                 actual_count = result.get("summary", {}).get("atom_count")
+                if not same_revision:
+                    self.confirmed.pop(target, None)
                 if same_revision and (expected_count is None or actual_count == expected_count):
                     if self.confirmed.get(target) != self.imports[target]:
                         self.confirmed[target] = self.imports[target]
@@ -1523,6 +1995,48 @@ class RunEvidence:
 
         return {"before_tool_callback": before_tool, "after_tool_callback": after_tool,
                 "on_tool_error_callback": on_tool_error}
+
+    def input_receipt(self, sandbox, path):
+        """Resolve an input from native receipts; ordinary files are not scientific artifacts."""
+        if (sandbox, path) in self.artifact_handoffs:
+            return self.artifact_handoffs[(sandbox, path)]
+        logs = getattr(self.trace, "invocations", None)
+        for row in reversed(list(logs.records("tools").values()) if logs else []):
+            args, result = row.get("effective_arguments", row.get("arguments", {})), row.get("response")
+            result = _payload(result) if isinstance(result, Mapping) else None
+            if (row.get("state") == "returned" and isinstance(args, Mapping) and args.get("sandbox") == sandbox
+                    and args.get("path") == path and isinstance(result, Mapping) and type(result.get("written")) is int and result["written"] > 0):
+                return {"path": path, "sandbox": sandbox, "write_invocation_id": row["id"], "source": "native file write", "candidate_eligible": False}
+            if (row.get("state") == "returned" and self.semantic_tool(row.get("name", "")) == "read_sandbox_file"
+                    and isinstance(args, Mapping) and args.get("sandbox") == sandbox and args.get("path") == path
+                    and isinstance(result, Mapping) and not result.get("error")
+                    and any(isinstance(result.get(field), str) for field in ("text", "content", "data_base64"))):
+                return {"path": path, "sandbox": sandbox, "read_invocation_id": row["id"],
+                        "source": "native observed file; guard still required", "candidate_eligible": False}
+        script = self.scripts.get((sandbox, path))
+        if script and (sandbox, path) in self.script_sources:
+            return {"path": path, "sandbox": sandbox, "source_version": script.version,
+                    "source": "native-confirmed saved script", "candidate_eligible": False}
+        for receipt in reversed(list(self.execution_receipts.values())):
+            if receipt["sandbox"] == sandbox:
+                for saved in receipt.get("saved_outputs", []):
+                    if saved.get("path") == path and saved.get("version_id"):
+                        return {**deepcopy(saved), "sandbox": sandbox, "command_id": receipt.get("command_id"),
+                                "source": "native saved output", "candidate_eligible": False}
+        return None
+
+    def _reuse_file_validation(self, sandbox, path, binding):
+        key = (sandbox, posixpath.normpath(path))
+        output = self.outputs.get(key)
+        digest = binding.get("content_digest")
+        if (not output or output.get("phase") != "validated" or not digest
+                or output.get("content_digest") != digest or not binding.get("version_id")
+                or (output.get("validation") or {}).get("environment_revision") != self.environment_revisions.get(sandbox, 0)):
+            return False
+        origin = output.get("derived_from") or {k: deepcopy(output[k]) for k in ("version_id", "command_id", "validation") if k in output}
+        self.outputs[key] = {**output, "version_id": binding["version_id"], "derived_from": origin,
+                             "reuse_scope": "Identical file bytes only; current measurements and checkpoint checks remain independent."}
+        return True
 
     def _invalidate_file(self, sandbox: str, path: str, reason: str) -> None:
         """Invalidate changed bytes and their exports, not unrelated scripts.
@@ -1593,10 +2107,20 @@ class RunEvidence:
             path = report.get("file")
             if isinstance(path, str) and report.get("passed") is True:
                 key = (sandbox, posixpath.normpath(path))
+                handoff = self.artifact_handoffs.get(key) or {}
+                build = next((row for row in self.workflow.checkpoints if row["stage"] == "build"), {})
+                selected = build.get("selected_candidate") or {}
+                if (selected.get("sandbox"), selected.get("path")) == key:
+                    handoff = selected
+                expected = handoff.get("content_digest")
+                if expected and report.get("content_digest") != expected:
+                    self._invalidate_file(sandbox, path, "candidate_version_mismatch")
+                    return
                 from .delivery import validation_identity
                 self.outputs[key] = {"sandbox": sandbox, "path": key[1], "phase": "validated",
                     "measurements": report, "execution_sequence": self.execution_sequence,
                     "validation": validation_identity(args, self.environment_revisions.get(sandbox, 0)),
+                    **({"version_id": handoff["version_id"], "content_digest": expected} if expected else {}),
                     "command_id": result.get("command_id")}
                 self.receipt_issues.pop(key, None)
                 self.notice(role, f"Independent file validation passed · {path}", stage="validated",
@@ -1609,9 +2133,11 @@ class RunEvidence:
                 return
             prior = self.outputs.get((sandbox, posixpath.normpath(source))) if isinstance(source, str) else None
             key = (sandbox, posixpath.normpath(path))
-            if prior and prior.get("phase") == "validated":
+            if (prior and prior.get("phase") == "validated"
+                    and (not prior.get("version_id") or report.get("content_digest") == prior.get("content_digest"))):
                 self.outputs[key] = {"sandbox": sandbox, "path": key[1], "phase": "exported",
-                    "validated_source": posixpath.normpath(source)}
+                    "validated_source": posixpath.normpath(source),
+                    **({"source_version_id": prior["version_id"]} if prior.get("version_id") else {})}
                 self.receipt_issues.pop(key, None)
                 self.notice(role, f"Validated structure converted · {path}; document import still required",
                             stage="exported", path=path)

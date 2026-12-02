@@ -99,17 +99,31 @@ OperationRequest = Annotated[
     Field(discriminator="operation"),
 ]
 _ADAPTER = TypeAdapter(OperationRequest)
-_BLOCK = re.compile(r"(?:^|\n)ATOMSCULPTOR REQUEST\n(?P<data>[^\n]+)\nEND ATOMSCULPTOR REQUEST(?:\n|$)")
+_MARKER = re.compile(r"^(?:END )?ATOMSCULPTOR REQUEST$", re.MULTILINE)
+_BLOCK = re.compile(r"^ATOMSCULPTOR REQUEST\n(?P<data>[^\n]+)\nEND ATOMSCULPTOR REQUEST$", re.MULTILINE)
+
+
+def operation_parameter_fields() -> dict[str, list[str]]:
+    """Describe known routing keys from the same schemas used by the panel."""
+    schema = _ADAPTER.json_schema()
+    definitions = schema["$defs"]
+    fields = {}
+    for name, ref in schema["discriminator"]["mapping"].items():
+        parameters = definitions[ref.rsplit("/", 1)[1]]["properties"]["parameters"]
+        fields[name] = definitions[parameters["$ref"].rsplit("/", 1)[1]]["required"]
+    return fields
 
 
 def parse_operation_request(prompt: str) -> OperationRequest | None:
     """Return typed data, or None for an ordinary free-form modelling turn."""
-    if "ATOMSCULPTOR REQUEST" not in prompt:
+    text = prompt.replace("\r\n", "\n")
+    markers = _MARKER.findall(text)
+    if not markers:
         return None
-    matches = list(_BLOCK.finditer(prompt))
-    if len(matches) != 1:
+    block = _BLOCK.search(text)
+    if block is None or len(markers) != 2:
         raise ValueError("Provide exactly one complete ATOMSCULPTOR REQUEST block")
-    raw = matches[0].group("data")
+    raw = block.group("data")
     if len(raw.encode("utf-8")) > 16 * 1024:
         raise ValueError("AtomSculptor operation data exceeds 16 KiB")
     try:

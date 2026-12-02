@@ -10,8 +10,8 @@ from google.adk.models.llm_request import LlmRequest
 from google.genai import types
 
 from oaw_atomsculptor.execution_steps import source_reader_function
+from test_workflow import PLAN, REQUEST as REQUEST, activate, evidence, tool
 from oaw_atomsculptor.harness import HarnessLimits
-from test_workflow import PLAN, REQUEST, activate, evidence, tool
 
 
 async def _saved_script(e, path="probe.py", code="print('measurement')"):
@@ -73,7 +73,7 @@ async def test_blocked_workflow_advertises_only_finish_task():
 
 # ------------------------------------------------ 4. subtask_inputs names paths and routes
 @pytest.mark.asyncio
-async def test_missing_input_paths_error_lists_paths_and_three_routes():
+async def test_missing_input_paths_error_explains_native_receipt_recovery():
     e = evidence(); await activate(e)
     await _saved_script(e)
     action = {"input_paths": ["probe_out.json"], "depends_on": [], "evidence_refs": []}
@@ -81,9 +81,9 @@ async def test_missing_input_paths_error_lists_paths_and_three_routes():
     assert rejected["error"]["code"] == "subtask_inputs"
     message = rejected["error"]["message"]
     assert "probe_out.json" in message
-    assert "oaw_measurements" in message and "emit" in message.lower()
-    assert "needs_plan_review" in message
-    assert "Inspecting files cannot create a receipt" in message
+    recovery = rejected["error"]["input_recovery"]
+    assert "read_sandbox_file" in recovery and "small successful text window" in recovery
+    assert rejected["error"]["missing_input_paths"] == ["probe_out.json"]
 
 
 # ------------------------------------------------ 5. helper contract documents machinery
@@ -125,8 +125,10 @@ async def test_execution_without_artifact_records_hints_about_planned_inputs():
                                sandbox="box", script_path="probe.py", source="print(1)",
                                question="q", expected_output="o", stop_condition="s")
     assert result["ok"], result
-    assert "probe_out.json" in result["next_action"]
-    assert "artifact records" in result["next_action"]
+    assert "advance_modelling_stage" in result["next_action"]
+    rejected = e.workflow.validate_dependencies(plan["stages"][1]["experiment"], e, "box")
+    assert rejected["error"]["missing_input_paths"] == ["probe_out.json"]
+    assert "read_sandbox_file" in rejected["error"]["input_recovery"]
 
 
 # ------------------------------------------------ 7. consumed review is valid prior evidence

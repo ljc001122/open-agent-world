@@ -88,8 +88,7 @@ async def test_preflight_blocks_before_builder_and_keeps_authorization_intact():
     e = setup(names=TOOLS - {"run_skill_script", "read_skill"})
     await tool(e, "finish_task", {"result": json.dumps(PLAN)}, "Task completed.", role="planner")
     with pytest.raises(AgentRuntimeError, match="preflight blocked.*read_skill, run_skill_script"):
-        e.workflow.accept_delegations(e, "atom_sculptor", [types.Part(function_call=
-            types.FunctionCall(name="structure_builder", args={"request": REQUEST}))])
+        e.workflow.before_delegation("structure_builder", {"request": REQUEST}, e)
     assert not e.workflow.active and not e.scripts
     assert e.workflow.snapshot()["missing_tools"] == ["read_skill", "run_skill_script"]
 
@@ -106,7 +105,7 @@ async def test_ready_environment_forces_save_then_execute_and_wait_without_rewri
     e = setup()
     await activate(e)
     req = request(); prepare(e, req)
-    assert declarations(req) == {"inspect_sandbox", "finish_task"}
+    assert {"execute_command", "inspect_sandbox", "finish_task"} <= declarations(req)
     await tool(e, "inspect_sandbox", {"sandbox": "box"}, {"state": "stopped"})
     req = request(); prepare(e, req)
     assert declarations(req) == {"start_sandbox", "finish_task"}
@@ -266,6 +265,7 @@ async def test_preparation_and_construction_recover_once_per_native_action():
     await tool(e, "finish_task", {"result": direct_plan()}, "Task completed.", role="planner")
     assert e.workflow.before_delegation("structure_builder") is None
     e.steps.available = True
+    e.actions.sandbox_states["box"] = "stopped"
     stage = e.workflow.plan[0]
     checks = e.workflow.requirements()
     first = {**stage["experiment"], "artifact": "intermediate.py",
@@ -284,19 +284,18 @@ async def test_preparation_and_construction_recover_once_per_native_action():
             calls += 1
             limits.append(req.config.max_output_tokens)
             text = "\n".join(p.text for c in req.contents for p in c.parts if p.text)
-            if calls <= 3:
-                action = "inspect_sandbox" if calls < 3 else "start_sandbox"
-                assert declarations(req) == {action, "finish_task"}
-                assert "HOST ACTION STATE" in text and e.original_request in text
-                assert "HOST STABLE CONTEXT" not in text and "HOST RUN EVIDENCE" not in text
+            if calls <= 2:
+                action = "start_sandbox"
+                assert {action, "finish_task"} <= declarations(req)
+                assert e.actions.allowed == {action, "finish_task"}
+                assert "HOST SANDBOX ACTION" in text and e.original_request in text
+                assert "HOST STABLE CONTEXT" in text and "HOST RUN EVIDENCE" in text
                 if calls != 1:
                     yield response(action)
                     return
-            elif calls == 5:
-                assert declarations(req) == {"advance_modelling_stage", "finish_task"}
-                declaration = next(d for t in req.config.tools for d in t.function_declarations
-                                   if d.name == "advance_modelling_stage")
-                assert declaration.parameters_json_schema["properties"]["stage"]["enum"] == ["refine"]
+            elif calls == 4:
+                assert {"advance_modelling_stage", "run_modelling_step", "finish_task"} <= declarations(req)
+                assert {"advance_modelling_stage", "run_modelling_step", "finish_task"} <= e.actions.allowed
                 assert "HOST STABLE CONTEXT" not in text
                 yield LlmResponse(content=types.Content(role="model", parts=[types.Part(function_call=
                     types.FunctionCall(id="refine", name="advance_modelling_stage", args={
@@ -304,13 +303,18 @@ async def test_preparation_and_construction_recover_once_per_native_action():
                     finish_reason="STOP")
                 return
             else:
-                assert "run_modelling_step" in declarations(req) and "HOST STABLE CONTEXT" in text
+                assert "run_modelling_step" in declarations(req)
+                if calls == 3:
+                    assert "HOST STABLE CONTEXT" in text
+                else:
+                    assert "HOST REFINED ACTION" in text and "HOST STABLE CONTEXT" not in text
+                    assert "intermediate.py" in text and "stage_checks" in text
             reply = response(truncated=True)
             reply.usage_metadata.thoughts_token_count = 1024
             yield reply
 
     model = bounded_output_model(Fixture(), e.trace, "structure_builder", e, SimpleNamespace(types=types), 16384)
-    for expected, state in [("inspect_sandbox", "stopped"), ("start_sandbox", "ready"),
+    for expected, state in [("start_sandbox", "ready"),
                             ("advance_modelling_stage", None)]:
         req = request(names); prepare(e, req)
         await e.trace.callbacks("structure_builder")["before_model_callback"](None, req)
@@ -327,8 +331,8 @@ async def test_preparation_and_construction_recover_once_per_native_action():
     await e.trace.callbacks("structure_builder")["before_model_callback"](None, req)
     with pytest.raises(AgentRuntimeError, match="single bounded recovery"):
         _ = [r async for r in model.generate_content_async(req)]
-    assert calls == 6 and not e.scripts and not e.imports
-    assert limits == [16384] * 6
+    assert calls == 5 and not e.scripts and not e.imports
+    assert limits == [16384] * 5
     assert e.output_recoveries == {"structure_builder": 2}
     assert e.output_budget() == {"used_tokens": 33, "output_tokens": 33, "reasoning_tokens": 3072}
 
@@ -339,15 +343,16 @@ async def test_preparation_projection_preserves_signed_provider_exchange():
 
     e = setup()
     await activate(e)
+    e.actions.sandbox_states["box"] = "stopped"
     req = request()
     req.config.system_instruction = "Existing provider instruction"
     req.contents = [types.Content(role="model", parts=[types.Part(
         thought_signature=b"signature", function_call=types.FunctionCall(id="native", name="inspect_sandbox"))])]
     prepare(e, req)
     projected = _project_action(req, e, "structure_builder", SimpleNamespace(types=types), recovering_output=False)
-    assert projected.contents == req.contents
+    assert projected.contents[:len(req.contents)] == req.contents
     assert projected.config.system_instruction == req.config.system_instruction
-    assert declarations(projected) == {"inspect_sandbox", "finish_task"}
+    assert declarations(projected) == {"start_sandbox", "finish_task"}
 
 
 @pytest.mark.asyncio
@@ -498,7 +503,51 @@ async def test_selected_81920_survives_output_recovery_and_next_request():
     assert e.closing_reason is None
     e.output_tokens += 81920
     req = request(); e.before_model("atom_sculptor", req, SimpleNamespace(types=types), 81920)
-    assert req.config.max_output_tokens == 4096  # Explicit coordinator role setting only.
+    assert req.config.max_output_tokens == 81920
+
+
+@pytest.mark.asyncio
+async def test_initial_coordinator_truncation_retries_only_delegation_with_selected_cap():
+    old_harness = {"coordinator_output_tokens": 4096}
+    e = setup(limits=HarnessLimits.model_validate(old_harness))
+    assert e.limits.coordinator_output_tokens is None and old_harness["coordinator_output_tokens"] == 4096
+    routes = {"planner", "structure_builder", "materials_project"}
+    req = request(routes | {"read_tool_result"})
+    req.config.system_instruction = "The user's coordinator instruction."
+    req.contents = [types.Content(role="user", parts=[types.Part(text=REQUEST)])]
+    e.before_model("atom_sculptor", req, SimpleNamespace(types=types), 81920)
+    await e.trace.callbacks("atom_sculptor")["before_model_callback"](None, req)
+    seen = []
+
+    class Fixture(BaseLlm):
+        model: str = "openai/coordinator-limit-fixture"
+
+        async def generate_content_async(self, outbound, stream=False):
+            seen.append((outbound.config.max_output_tokens, declarations(outbound)))
+            if len(seen) == 1:
+                yield response(truncated=True)
+                return
+            texts = [p.text for c in outbound.contents for p in c.parts if p.text]
+            assert REQUEST in texts
+            assert any(text.startswith("HOST DELEGATION RECOVERY") for text in texts)
+            assert not any(text.startswith("HOST OUTPUT-LIMIT RECOVERY") for text in texts)
+            assert outbound.config.system_instruction == "The user's coordinator instruction."
+            yield response("structure_builder")
+
+    model = bounded_output_model(Fixture(), e.trace, "atom_sculptor", e, SimpleNamespace(types=types), 81920)
+    accepted = [r async for r in model.generate_content_async(req)]
+    assert [r.content.parts[0].function_call.name for r in accepted] == ["structure_builder"]
+    assert seen == [(81920, routes | {"read_tool_result"}), (81920, routes)]  # root recovery retains its actual delegation-only projection
+    assert declarations(req) == routes | {"read_tool_result"}
+    assert e.output_recoveries == {"atom_sculptor": 1}
+    assert e.workflow.plan is None and not e.scripts
+
+
+def test_explicit_coordinator_cap_is_respected_below_oaw_selection():
+    e = setup(limits=HarnessLimits(coordinator_output_tokens=8192))
+    req = request()
+    e.before_model("atom_sculptor", req, SimpleNamespace(types=types), 81920)
+    assert req.config.max_output_tokens == 8192
 
 
 def test_explicit_specialist_cap_is_respected_below_oaw_selection():
@@ -665,12 +714,16 @@ async def test_dependency_failure_takes_priority_over_local_science_repair():
     prepare(e, req)
     assert "Infrastructure preparation failed" in e.actions.last_action
     assert "install_python_packages" in declarations(req) and "run_modelling_step" not in declarations(req)
-    # Successful native preparation updates the cached scope; local source
-    # repair then becomes the current action again without a new plan.
+    # Successful native preparation removes the infrastructure gate and keeps
+    # the failed source available; a repair/diagnostic choice is not forced.
     await tool(e, "install_python_packages", {"sandbox": "box", "requirements": ["numpy", "ase"]},
         {"ready": True, "python_environment": {"ready": True, "dependencies": {"state": "ready", "ready": True}}})
     assert e.actions.environment_action(e) is None
-    assert e.workflow.local_repair(e)
+    assert e.workflow.local_repair(e) is None
+    assert e.latest_experiment().exit_code == 1
+    prepare(e, request(names | {"run_modelling_step", "patch_modelling_step"}))
+    assert "Infrastructure preparation failed" not in e.actions.last_action
+    assert {"run_modelling_step", "patch_modelling_step", "advance_modelling_stage"} <= e.actions.allowed
 
 
 def test_planner_requires_executable_experiments():
@@ -875,3 +928,20 @@ async def test_native_idle_recovery_owns_silence_instead_of_action_retry(monkeyp
     assert all(p["stage"] == ("first_byte" if empty_keepalive else "mid_stream") for p in diagnostics)
     assert not e.scripts and not e.imports
     assert e.trace.recovery_deadlines == {}
+
+
+def test_unplanned_single_sandbox_preparation_returns_to_modelling_when_ready():
+    from oaw_atomsculptor.model_recovery import _project_action
+
+    e = setup()
+    req = request({"inspect_sandbox", "start_sandbox", "run_modelling_step", "finish_task"})
+    for declaration in req.config.tools[0].function_declarations:
+        if declaration.name in {"inspect_sandbox", "start_sandbox"}:
+            declaration.parameters_json_schema = {"properties": {"sandbox": {"enum": ["box"]}}}
+    def project():
+        return _project_action(req, e, "structure_builder", SimpleNamespace(types=types), recovering_output=False)
+    assert project() is req  # Unknown state does not shrink the task to inspection.
+    e.actions.sandbox_states["box"] = "stopped"
+    assert declarations(project()) == {"start_sandbox", "finish_task"}
+    e.actions.sandbox_states["box"] = "ready"
+    assert project() is req

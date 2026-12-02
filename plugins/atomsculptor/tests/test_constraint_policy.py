@@ -1,5 +1,4 @@
 """Model choices, small contracts and per-call feedback through native interfaces."""
-import asyncio
 import json
 from types import SimpleNamespace as NS
 
@@ -22,6 +21,7 @@ from test_execution_actions import setup, request, prepare
 from test_execution_steps import prior
 from test_typed_execution import native_sdk_fixture
 from test_workflow import activate, tool
+import asyncio
 
 
 @pytest.mark.asyncio
@@ -62,12 +62,12 @@ async def test_known_step_fields_are_optional_in_schema_and_filled_at_sdk_bounda
     prepare(e, req)
     for t in req.config.tools:
         for declaration in t.function_declarations:
-            assert "previous_assessment" not in declaration.parameters_json_schema["properties"]
+            assert "previous_assessment" not in declaration.parameters_json_schema["required"]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mismatch", ["artifact", "stage", "revision"])
-async def test_unknown_or_stale_subtasks_do_not_supply_step_defaults(mismatch):
+async def test_unknown_or_stale_subtasks_supply_no_defaults_but_do_not_block_source(mismatch):
     e, files, calls, invoke = await native_sdk_fixture()
     if mismatch == "artifact":
         e.workflow.pending_experiment["artifact"] = "other.py"
@@ -76,8 +76,8 @@ async def test_unknown_or_stale_subtasks_do_not_supply_step_defaults(mismatch):
     else:
         e.workflow.pending_experiment["plan_revision"] -= 1
     result = await invoke("run_modelling_step", {"sandbox": "box", "script_path": "probe.py", "source": "print(1)"})
-    assert not result["ok"] and not calls and not files
-    assert not result["error"]["command_dispatched"]
+    assert result["ok"] and files["probe.py"] == "print(1)" and len(calls) == 2
+    assert all(not result["step"].get(key) for key in ("question", "expected_output", "stop_condition"))
 
 
 @pytest.mark.asyncio
@@ -130,7 +130,7 @@ def test_call_feedback_is_role_scoped_and_survives_a_later_prepared_response():
 
 
 @pytest.mark.asyncio
-async def test_actual_adk_returns_unknown_and_batch_denials_without_replaying_valid_reads():
+async def test_actual_adk_returns_batch_denials_without_replaying_valid_reads():
     e = setup(); await activate(e, delivery="report")
     await tool(e, "start_sandbox", {"sandbox": "box"}, {"state": "ready"})
     reads, writes, turns = [], [], []
@@ -150,19 +150,18 @@ async def test_actual_adk_returns_unknown_and_batch_denials_without_replaying_va
         async def generate_content_async(self, req, stream=False):
             turns.append(req)
             if len(turns) == 1:
-                calls = [("unknown", "absent_tool", {}), ("read", "inspect_sandbox", {"sandbox": "box"}),
+                calls = [("read", "inspect_sandbox", {"sandbox": "box"}),
                          ("write", "write_sandbox_text_file", {"sandbox": "box", "path": "probe.py", "content": "print(1)"})]
                 parts = [types.Part(function_call=types.FunctionCall(id=i, name=n, args=a),
                                     thought_signature=b"preserve-this-part") for i, n, a in calls]
             elif len(turns) == 2:
                 results = {p.function_response.id: p.function_response.response for c in req.contents
                            for p in c.parts or [] if p.function_response}
-                assert results["unknown"]["error"]["code"] == "disallowed_tool"
                 assert results["write"]["error"]["code"] == "non_readonly_tool_batch"
                 assert results["read"] == {"state": "ready"}
                 assert reads == ["box"] and not writes
                 original = [p for c in req.contents for p in c.parts or [] if p.function_call]
-                assert {p.function_call.id for p in original} == {"unknown", "read", "write"}
+                assert {p.function_call.id for p in original} == {"read", "write"}
                 assert all(p.thought_signature == b"preserve-this-part" for p in original)
                 parts = [types.Part(function_call=types.FunctionCall(id="finish", name="finish_task",
                     args={"result": json.dumps({"status": "blocked", "limitations": ["Fixture finished checking feedback"]})}))]

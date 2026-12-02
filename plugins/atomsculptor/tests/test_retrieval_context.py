@@ -14,7 +14,7 @@ from backend.agents.request_recovery import recover_request
 from backend.agents.request_window import ContextCapabilities, RequestWindow
 from backend.sandbox.files import operate
 from backend.sandbox.models import SandboxValidationError
-from backend.tests.test_invocation_logs import native
+from backend.tests.test_invocation_logs import native as native
 from backend.tests.test_request_window import MemoryContext
 from oaw_atomsculptor.execution_steps import source_reader_function, workflow_argument_error
 from oaw_atomsculptor.runtime import _model_callbacks
@@ -181,6 +181,7 @@ async def test_repeated_visible_reads_get_feedback_without_blocking_normal_retri
         await append_read(e, req, name, offset=offset, limit=limit)
         assert host() is None  # Overlap with genuinely new characters is progress.
         await window.prepare(req)
+    assert e.retrieval_progress.progress_revision == 2
     await append_read(e, req, 'duplicate', offset=250, limit=250)
     assert host()['status'] == 'repeated_visible_read'
     await window.prepare(req)
@@ -195,6 +196,7 @@ async def test_repeated_visible_reads_get_feedback_without_blocking_normal_retri
     window.visible_reads = []
     await append_read(e, req, 'restore-page', offset=300, limit=100)
     assert host() is None
+    assert e.retrieval_progress.progress_revision == 2
     await window.prepare(req)
     e.pending['native-operation'] = [('box', 'step.py')]
     await append_read(e, req, 'read-while-waiting', offset=300, limit=100)
@@ -249,3 +251,16 @@ def test_patch_feedback_identifies_edit_and_match_locations_without_writing(tmp_
     with pytest.raises(SandboxValidationError, match='Edit 1: old text matched 0 times'):
         operate(tmp_path, 'step.py', 'edit', edits=[{'old': 'missing', 'new': 'replacement'}])
     assert path.read_text() == original
+
+
+@pytest.mark.asyncio
+async def test_combined_source_selectors_and_end_past_eof():
+    e, calls, run = await setup()
+    await run(source=SOURCE)
+    read = source_reader_function(e)
+    result = await read('box', 'step.py', symbol='compute', query='return value+1')
+    assert result['ok'] and 'return value + 1' in result['text']
+    line = result['start_line']
+    ranged = await read('box', 'step.py', start_line=line, end_line=100000, query='return value + 1')
+    assert ranged['ok'] and 'return value + 1' in ranged['text']
+    assert len(calls) == 2

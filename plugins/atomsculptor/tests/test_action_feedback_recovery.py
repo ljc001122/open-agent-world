@@ -73,15 +73,21 @@ async def test_identical_rejected_calls_are_detected_after_feedback_with_new_ids
             yield response((f"save-{turns}", "write_sandbox_text_file", {"sandbox": "box", "path": "probe.py", "content": "print(1)"}),
                            (f"execute-{turns}", "execute_command", {"sandbox": "box", "argv": ["python3", "probe.py"]}))
     model = bounded_output_model(Fixture(), e.trace, "structure_builder", e, NS(types=types), 81920)
-    for _ in range(2):
-        prepare(e, req := request()); accepted = await complete(e, model, req)
+    history = []
+    for _ in range(e.limits.repeated_error_limit):
+        prepare(e, req := request())
+        req.contents.extend(history)
+        accepted = await complete(e, model, req)
+        history.append(accepted[0].content)
         for part in accepted[0].content.parts:
             call = part.function_call
             result = await tool(e, call.name, call.args, {}, call_id=call.id)
             assert result["error"]["code"] == "non_readonly_tool_batch"
-    with pytest.raises(HarnessStopped, match="unchanged rejected .*non_readonly_tool_batch"):
-        prepare(e, request())
-    assert turns == 2 and e.actions.recoveries == 0 and not e.scripts and not e.executions
+            history.append(types.Content(role="user", parts=[types.Part(function_response=types.FunctionResponse(
+                name=call.name, id=call.id, response=result))]))
+    prepare(e, request())
+    assert e.block_reason is None and e._protocol_handoff["code"]=="non_readonly_tool_batch"
+    assert turns == e.limits.repeated_error_limit and e.actions.recoveries == 0 and not e.scripts and not e.executions
 
 
 @pytest.mark.asyncio
@@ -95,7 +101,7 @@ async def test_a_changed_protocol_error_gets_its_own_call_feedback():
             nonlocal turns
             turns += 1
             if turns == 1:
-                yield response(("unknown", "unavailable_tool", {}))
+                yield response(("unavailable-in-phase", "inspect_sandbox", {"sandbox": "box"}))
             elif turns == 2:
                 yield response(("save", "write_sandbox_text_file", {"sandbox": "box", "path": "probe.py"}),
                                ("execute", "execute_command", {"sandbox": "box", "argv": ["python3", "probe.py"]}))
@@ -121,6 +127,7 @@ async def test_a_changed_protocol_error_gets_its_own_call_feedback():
 async def test_readonly_batch_remains_accepted_without_a_recovery():
     e = setup()
     await activate(e)
+    await tool(e, "start_sandbox", {"sandbox": "box"}, {"state": "ready"})
 
     class Fixture(BaseLlm):
         model: str = "openai/action-feedback-fixture"
@@ -208,3 +215,76 @@ async def test_file_preview_feedback_is_scoped_to_its_native_file_reference():
     assert e.correction_feedback == feedback
     await tool(e, "preview_file", {"file": reference}, {"data": "", "size_bytes": 0})
     assert e.correction_feedback is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_plan", [False, True])
+@pytest.mark.parametrize("repeats", [False, True])
+async def test_unknown_tool_is_corrected_before_sdk_dispatch_even_without_a_plan(with_plan, repeats):
+    e = setup()
+    if with_plan:
+        await activate(e)
+        await tool(e, "start_sandbox", {"sandbox": "box"}, {"state": "ready"})
+    turns = 0
+    class Fixture(BaseLlm):
+        model: str = "openai/unavailable-tool-fixture"
+        async def generate_content_async(self, req, stream=False):
+            nonlocal turns
+            turns += 1
+            if turns == 1 or repeats:
+                yield response(("unknown", "not_a_registered_tool", {}),
+                               ("must-not-dispatch", "inspect_sandbox", {"sandbox": "box"}))
+            else:
+                assert any("HOST TOOL AVAILABILITY" in (p.text or "") for c in req.contents for p in c.parts)
+                yield response(("corrected", "inspect_sandbox", {"sandbox": "box"}))
+    model = bounded_output_model(Fixture(), e.trace, "structure_builder", e, NS(types=types), 81920)
+    prepare(e, req := request())
+    if repeats:
+        with pytest.raises(HarnessStopped, match="unavailable tools after correction"):
+            await complete(e, model, req)
+        assert turns == 2 and not e.scripts and not e.executions
+    else:
+        accepted = await complete(e, model, req)
+        assert turns == 2 and len(accepted) == 1
+        assert [p.function_call.id for p in accepted[0].content.parts] == ["corrected"]
+        assert not e.scripts and not e.executions and not e.block_reason
+
+
+@pytest.mark.asyncio
+async def test_native_skill_before_plan_obeys_existing_single_mutation_policy():
+    e = setup()
+    class Fixture(BaseLlm):
+        model: str = "openai/initial-skill-batch-fixture"
+        async def generate_content_async(self, req, stream=False):
+            yield response(("build-one", "run_skill_script", {"sandbox": "box", "argv": ["build"]}),
+                           ("build-two", "run_skill_script", {"sandbox": "box", "argv": ["build"]}))
+    model = bounded_output_model(Fixture(), e.trace, "structure_builder", e, NS(types=types), 81920)
+    prepare(e, req := request())
+    accepted = await complete(e, model, req)
+    for part in accepted[0].content.parts:
+        call = part.function_call
+        rejected = await tool(e, call.name, call.args, {}, call_id=call.id)
+        assert rejected["error"]["code"] == "non_readonly_tool_batch"
+    assert e.workflow.plan is None and not e.scripts and not e.skill_operations
+
+
+@pytest.mark.asyncio
+async def test_rejection_identity_changes_after_a_real_saved_source_repair():
+    e = setup(); await activate(e)
+    args = {"sandbox":"box", "path":"probe.py", "content":"print(1)"}
+    await tool(e, "write_sandbox_text_file", args, {"written":8})
+    rejected = {"ok":False, "error":{"code":"example_contract", "kind":"step_contract",
+                                      "command_dispatched":False}}
+    action = {"sandbox":"box", "script_path":"probe.py"}
+    e.record_rejection("structure_builder", "run_modelling_step", action, rejected)
+    for state in e._rejected_actions.values():
+        state["feedback_offered"] = True
+    await tool(e, "write_sandbox_text_file", {**args,"content":"print(2)"}, {"written":8})
+    e.record_rejection("structure_builder", "run_modelling_step", action, rejected)
+    assert e.block_reason is None
+    for state in e._rejected_actions.values():
+        state["feedback_offered"] = True
+    for _ in range(e.limits.repeated_error_limit - 1):
+        e.record_rejection("structure_builder", "run_modelling_step", action, rejected)
+        for state in e._rejected_actions.values():state["feedback_offered"] = True
+    assert e.block_reason is None and e._protocol_handoff["code"]=="example_contract"

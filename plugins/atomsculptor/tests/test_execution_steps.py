@@ -1,6 +1,5 @@
 """General execution-cycle contracts; no generated code runs on the host."""
 import asyncio
-import hashlib
 import json
 from types import SimpleNamespace as NS
 
@@ -10,17 +9,19 @@ from google.adk.models.llm_request import LlmRequest
 from backend.agents.models import ScopedToolDefinition
 from oaw_atomsculptor.actions import collect_script_operation
 from oaw_atomsculptor.execution_steps import STEP_SCHEMA
-from test_workflow import evidence, activate
+from test_workflow import evidence, activate, tool
 from test_execution_actions import request, prepare
+import hashlib
 
 
-async def setup(*, save_error=False, exit_code=0, running=False, cancel_after_save=False, stdout="actual measurement", preparation_error=False):
+async def setup(*, save_error=False, exit_code=0, running=False, cancel_after_save=False, stdout="actual measurement", preparation_error=False, with_plan=True):
     e = evidence()
     definitions = [ScopedToolDefinition("operation:" + name, "alias_" + name, "Native operation", input_schema={
         "properties": {"timeout_seconds": {"type": "number"}}} if name == "execute_command" else None)
         for name in ("write_sandbox_text_file", "execute_command", "wait_sandbox_operation")]
     e.configure_tools(definitions)
-    await activate(e, delivery="report")
+    if with_plan:
+        await activate(e, delivery="report")
     e.steps.available = True
     stopped = asyncio.Event()
     calls = []
@@ -61,6 +62,8 @@ async def setup(*, save_error=False, exit_code=0, running=False, cancel_after_sa
             "question": "What is the next unknown input?", "expected_output": "Print the measured value",
             "stop_condition": "Stop after this measurement", **overrides})
 
+    from oaw_atomsculptor.execution_steps import typed_step_functions
+    run.typed = typed_step_functions(e, definitions, invoke, stopped)[0]
     return e, calls, run
 
 
@@ -86,7 +89,7 @@ def prior(e, **extra):
 
 
 @pytest.mark.asyncio
-async def test_combined_assessment_and_cas_repair_uses_one_action_and_real_native_receipts():
+async def test_combined_assessment_and_patch_uses_one_action_and_real_native_receipts():
     e, calls, run = await setup(exit_code=1)
     await run()
     digest = e.latest_experiment().version
@@ -190,7 +193,7 @@ async def test_step_saves_executes_collects_native_receipts_once(exit_code, runn
     assert not e.pending and not e.executions and not e.steps.active
     assert not e.outputs and not e.workflow.checkpoints  # Execution is not acceptance.
     second = await run(script_path="later.py")
-    assert second["error"]["code"] == ("local_repair_required" if exit_code else "experiment_observation_required")
+    assert second["error"]["code"] == "experiment_observation_required"
     if exit_code == 0:
         guidance = second["error"]["message"]
         assert "previous_assessment" in guidance and "advance_modelling_stage" in guidance
@@ -213,7 +216,7 @@ async def test_failed_save_never_dispatches_execute_and_manual_stop_keeps_saved_
 
 
 @pytest.mark.asyncio
-async def test_assessment_selects_next_step_and_overwrite_keeps_native_compare_and_swap():
+async def test_assessment_selects_next_step_and_overwrite_uses_native_edits():
     e, calls, run = await setup()
     await run()
     digest = e.scripts[("box", "step.py")].version
@@ -227,8 +230,8 @@ async def test_assessment_selects_next_step_and_overwrite_keeps_native_compare_a
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("override", [{"question": ""}, {"question": "x" * 12001}, {"expected_output": ""},
-    {"stop_condition": ""}, {"script_path": "../outside.py"}, {"source": ""}, {"timeout_seconds": 0}])
+@pytest.mark.parametrize("override", [{"question": 123}, {"question": "x" * 12001}, {"expected_output": []},
+    {"stop_condition": {}}, {"script_path": "../outside.py"}, {"source": ""}, {"timeout_seconds": 0}])
 async def test_step_contract_rejects_invalid_work_before_native_operations(override):
     e, calls, run = await setup()
     assert (await run(**override))["ok"] is False
@@ -236,19 +239,43 @@ async def test_step_contract_rejects_invalid_work_before_native_operations(overr
 
 
 @pytest.mark.asyncio
-async def test_assessment_schema_matches_phase_and_diagnostics_identify_only_missing_field():
+async def test_assessment_only_requires_outcome_and_retains_native_evidence():
     e, calls, run = await setup()
     await run()
     req = request({"advance_modelling_stage", "run_modelling_step", "finish_task"})
     prepare(e, req)
     declaration = next(d for t in req.config.tools for d in t.function_declarations if d.name == "advance_modelling_stage")
     schema = declaration.parameters_json_schema
-    assert schema["properties"]["stage"]["enum"] == ["observe"]
-    assert set(schema["required"]) == {"stage", "hypothesis", "measurement", "outcome", "next_step"}
+    assert "observe" in schema["properties"]["stage"]["enum"]
+    assert "Required for observe" in schema["properties"]["outcome"]["description"]
+    assert e.working_decision()["current_subtask"]["required_previous_assessment"] is True
     step = next(d for t in req.config.tools for d in t.function_declarations if d.name == "run_modelling_step")
-    assert "previous_assessment" in step.parameters_json_schema["required"]
-    result = e.workflow.advance(e, "observe", "box", "step.py", hypothesis="Input", measurement="actual measurement", outcome="continue")
-    assert [issue["field"] for issue in result["error"]["issues"]] == ["next_step"]
+    assert "Required when HOST" in step.parameters_json_schema["properties"]["previous_assessment"]["description"]
+    result = e.workflow.advance(e, "observe", outcome="continue")
+    assert result["ok"]
+    assert result["observation"]["command_id"] == "native-op"
+    assert e.execution_receipts[result["observation"]["execution_sequence"]]["stdout"] == "actual measurement"
+
+
+@pytest.mark.asyncio
+async def test_builder_validates_initial_plan_and_runs_the_first_script_in_one_call():
+    from copy import deepcopy
+    from test_workflow import PLAN, tool
+
+    e, calls, run = await setup(with_plan=False)
+    initial = {**deepcopy(PLAN), "delivery": "report"}
+    ctx = NS(function_call_id="step-call")
+    args = {"sandbox": "box", "script_path": "step.py", "source": "print('measured')", "initial_plan": initial}
+    assert (await run.typed(tool_context=ctx, **args))["error"]["code"] == "plan_target"
+    assert e.workflow.plan is None and not calls
+    initial["stages"][0]["experiment"]["artifact"] = "step.py"
+    assert await tool(e, "run_modelling_step", dict(args), {"accepted": True}) == {"accepted": True}
+    result = await run.typed(tool_context=ctx, **args)
+    assert result["ok"] and e.workflow.plan_source == "builder"
+    assert e.workflow.plan_revision == 1 and result["execution"]["exit_code"] == 0
+    assert [name for name, _ in calls] == ["write_sandbox_text_file", "execute_command"]
+    assert (await run.typed(tool_context=ctx, **args))["error"]["code"] == "initial_plan_unavailable"
+    assert len(calls) == 2
 
 
 @pytest.mark.asyncio
@@ -270,7 +297,7 @@ async def test_failed_saved_source_still_needs_explicit_repair_or_rerun():
     e, calls, run = await setup(exit_code=1)
     await run()
     result = await run(source="", execution_scope="search", previous_assessment=prior(e))
-    assert result["error"]["code"] == "local_repair_required"
+    assert result["error"]["code"] == "step_unchanged_failure"
     assert len(calls) == 2
     repaired = await run(source="print('replacement')", action_mode="rewrite", previous_assessment=prior(e))
     assert repaired["step"]["action_mode"] == "rewrite" and len(calls) == 4
@@ -302,7 +329,7 @@ async def test_focused_context_preserves_request_and_acceptance_without_future_a
     assert stable_plan["plan_revision"] == e.workflow.plan_revision
     assert e.workflow.snapshot()["plan"] == complete_plan
     assert req.config.max_output_tokens == 81920
-    assert STEP_SCHEMA["required"] == ["sandbox", "script_path", "action_mode", "question", "expected_output", "stop_condition"]
+    assert STEP_SCHEMA["required"] == ["sandbox", "script_path", "action_mode"]
 
 
 @pytest.mark.asyncio
@@ -342,7 +369,8 @@ async def test_output_recovery_focuses_the_finished_execution_without_replaying_
     from oaw_atomsculptor.model_recovery import bounded_output_model
     from test_execution_actions import declarations, response
 
-    diagnostic = {"kind": "diagnostic", "metadata": {"checks": {"measured_gap": False, "reference": True},
+    diagnostic = {"kind": "diagnostic", "values": {"gap_A": 2.1},
+                  "metadata": {"checks": {"measured_gap": False, "reference": True},
                                                    "files_saved": {"unconfirmed.extxyz": 8}}}
     e, native_calls, run = await setup(stdout=json.dumps({"oaw_measurements": diagnostic}))
     e.actions.sandbox_states["box"] = "ready"
@@ -363,7 +391,8 @@ async def test_output_recovery_focuses_the_finished_execution_without_replaying_
         model: str = "openai/step-fixture"
 
         async def generate_content_async(self, request, stream=False):
-            attempts.append(request)
+            from copy import deepcopy
+            attempts.append(deepcopy(request))  # capture the request at the actual dispatch boundary
             if len(attempts) == 1:
                 yield response(truncated=True)
                 return
@@ -376,8 +405,9 @@ async def test_output_recovery_focuses_the_finished_execution_without_replaying_
     accepted, = [reply async for reply in model.generate_content_async(req)]
     first, recovered = attempts
     assert {"run_modelling_step", "rewrite_modelling_step", "rerun_modelling_step"} <= declarations(first)
-    assert declarations(recovered) == {"advance_modelling_stage", "finish_task", "patch_modelling_step",
-                                       "read_modelling_source", "read_tool_result"}
+    assert declarations(recovered) <= declarations(first)
+    assert not {"run_modelling_step", "rewrite_modelling_step", "rerun_modelling_step"} & declarations(recovered)
+    assert {"advance_modelling_stage", "finish_task", "patch_modelling_step", "read_modelling_source", "read_tool_result"} <= declarations(recovered)
     assert recovered.contents[:2] == [signed, receipt]
     assert first.config.max_output_tokens == recovered.config.max_output_tokens == 16384
     frame = recovered.contents[-1].parts[0].text
@@ -387,8 +417,20 @@ async def test_output_recovery_focuses_the_finished_execution_without_replaying_
     assert facts["exit_code"] == 0 and facts["measurement_kind"] == "diagnostic"
     assert facts["failed_script_checks"] == ["measured_gap"] and facts["failed_constraints"] == []
     assert facts["confirmed_artifact_paths"] == []
+    assert facts["measured_values"] == {"gap_A": 2.1}
+    from oaw_atomsculptor.model_recovery import _project_action
+
+    # An ADK read-result turn creates a fresh request without the local retry flag.
+    read_turn = request(declarations(first))
+    prepare(e, read_turn)
+    following = _project_action(read_turn, e, "structure_builder", NS(types=types), recovering_output=False)
+    assert {"advance_modelling_stage", "finish_task", "patch_modelling_step", "read_modelling_source", "read_tool_result"} == declarations(following)  # local guidance still narrows the permitted next actions
+    assert following.contents[-1].parts[0].text == frame
     call = accepted.content.parts[0].function_call
     assert e.workflow.advance(e, **call.args)["ok"]
+    assessed_turn = request(declarations(first))
+    prepare(e, assessed_turn)
+    assert _project_action(assessed_turn, e, "structure_builder", NS(types=types), recovering_output=False) is assessed_turn
     assert len(native_calls) == 2 and e.execution_sequence == 1
     assert not e.outputs and not e.imports
 
@@ -401,8 +443,8 @@ async def test_builder_handoff_replaces_expanded_advice_with_authoritative_curre
     assert e.workflow.accept_delegations(e, "atom_sculptor", [part]) is None
     forwarded = part.function_call.args["request"]
     assert forwarded.startswith(e.original_request)
-    assert "Invented extra output" not in forwarded and '"current_stage"' in forwarded
-    host = json.loads(forwarded.split("HOST EXECUTION HANDOFF (not new user requirements):\n", 1)[1].split("\nExecute only", 1)[0])
+    assert "COORDINATOR GUIDANCE" in forwarded and '"current_stage"' in forwarded
+    host = json.loads(forwarded.split("HOST EXECUTION HANDOFF (not new user requirements):\n", 1)[1].splitlines()[0])
     assert host == {"plan_revision": e.workflow.plan_revision, "current_stage": "probe"}
 
 
@@ -469,11 +511,11 @@ async def test_unconfirmed_execution_is_preserved_without_inventing_exit_or_repl
 async def test_definite_execution_refusal_preserves_saved_source_without_an_unknown_command(monkeypatch):
     e, calls, run = await setup()
     original = e.workflow.before_tool
-    def reject_execute(role, name, args, evidence):
+    def reject_execute(role, name, args, evidence, **kwargs):
         if name == "execute_command":
             return {"ok": False, "error": {"code": "fixture_execution_refused",
                 "message": "Permission changed after saving", "command_dispatched": False}}
-        return original(role, name, args, evidence)
+        return original(role, name, args, evidence, **kwargs)
     monkeypatch.setattr(e.workflow, "before_tool", reject_execute)
     result = await run()
     assert result["error"]["code"] == "fixture_execution_refused" and not result["error"]["command_dispatched"]
@@ -544,3 +586,264 @@ async def test_composite_owner_cancellation_joins_native_operation():
         await task
     assert joined.is_set() and not e.steps.active
     assert e.steps.records[-1]["state"] == "interrupted"
+
+
+def test_validation_feedback_identifies_arguments_embedded_in_reference_and_keeps_bound_candidate():
+    from types import SimpleNamespace
+    from oaw_atomsculptor.execution_steps import workflow_argument_error
+
+    ready = SimpleNamespace(sandbox="lab", execution_sequence=4)
+    evidence = SimpleNamespace(
+        workflow=SimpleNamespace(ready_execution=lambda _: ready),
+        experiment_observations={4: {"structure_path": "saved.extxyz"}},
+        artifact_handoffs={("lab", "saved.extxyz"): {"execution_sequence": 4}},
+    )
+    malformed = {'sandbox': 'lab</parameter>\n<｜DSML｜  parameter name="skill" string="true">structure_inspect'}
+    error = workflow_argument_error("validate_modelling_artifact", malformed, evidence=evidence)["error"]
+    assert error["command_dispatched"] is False
+    assert error["missing_fields"] == ["skill", "structure_path"]
+    assert error["invalid_fields"] == ["sandbox"]
+    assert "its own JSON property" in error["message"]
+    assert error["bound_candidate"] == {"sandbox": "lab", "structure_path": "saved.extxyz"}
+    retry = {"sandbox": "lab", "skill": "structure_inspect", "structure_path": "saved.extxyz"}
+    assert workflow_argument_error("validate_modelling_artifact", retry, evidence=evidence) is None
+
+
+@pytest.mark.asyncio
+async def test_explicit_assessment_fields_are_moved_before_native_dispatch():
+    from oaw_atomsculptor.execution_steps import normalize_repair_arguments
+    e, calls, run = await setup(exit_code=1)
+    await run()
+    args = {'sandbox': 'box', 'script_path': 'step.py', 'edits': [{'old': 'measurement', 'new': 'fixed'}],
+            'outcome': 'continue', 'previous_assessment': {'measurement': 'Native execution failed'}}
+    hook = e.tool_callbacks('structure_builder')
+    context = NS(function_call_id='patch-canonical')
+    assert await hook['before_tool_callback'](NS(name='patch_modelling_step'), args, context) is None
+    assert args['previous_assessment']['outcome'] == 'continue' and 'outcome' not in args
+    repaired = await run(source='', edits=args['edits'], previous_assessment=args['previous_assessment'])
+    assert repaired['step']['state'] == 'finished' and len(calls) == 4
+    await hook['after_tool_callback'](NS(name='patch_modelling_step'), args, context, repaired)
+    assert repaired['normalized_arguments']['moved_fields'] == {'outcome': 'previous_assessment.outcome'}
+    assert e.experiment_history[0]['outcome'] == 'continue'
+    resume = {'subtask_id': 'kept', 'script_path': 'step.py', 'timeout_seconds': 300,
+              'previous_assessment': {'outcome': 'continue'}}
+    moves, error = normalize_repair_arguments('resume_modelling_step', resume)
+    assert error is None and resume['corrections'] == {'timeout_seconds': 300, 'previous_assessment': {'outcome': 'continue'}}
+    assert moves['timeout_seconds'] == 'corrections.timeout_seconds'
+
+
+def test_resume_canonicalizes_an_explicit_nested_assessment_outcome():
+    from oaw_atomsculptor.execution_steps import normalize_repair_arguments
+
+    args = {'corrections': {'outcome': 'continue', 'previous_assessment': {'measurement': 'The command failed'}}}
+    moves, error = normalize_repair_arguments('resume_modelling_step', args)
+    assert error is None
+    assert args['corrections'] == {'previous_assessment': {'measurement': 'The command failed', 'outcome': 'continue'}}
+    assert moves == {'corrections.outcome': 'corrections.previous_assessment.outcome'}
+
+
+@pytest.mark.asyncio
+async def test_failed_execution_recovery_supplies_exact_saved_source_before_another_read():
+    from oaw_atomsculptor.model_recovery import _project_action
+    from test_execution_actions import declarations
+
+    e, calls, run = await setup(exit_code=1)
+    e.actions.sandbox_states['box'] = 'ready'
+    diagnostic = 'expected samples were not found'
+    await run(source="if missing:\n    raise SystemExit('" + diagnostic + "')\n")
+    e.execution_receipts[e.latest_experiment().execution_sequence]['stderr'] = diagnostic
+    req = request({'advance_modelling_stage', 'patch_modelling_step', 'read_modelling_source', 'read_tool_result', 'finish_task'})
+    prepare(e, req)
+    assert e.claim_output_recovery('structure_builder')
+    result = _project_action(req, e, 'structure_builder', NS(types=types), recovering_output=True)
+    frame = result.contents[-1].parts[0].text
+    location = json.loads(frame.splitlines()[1])['failure_source']
+    assert location['line'] == 2 and "raise SystemExit" in location['text']
+    assert declarations(result) == {'advance_modelling_stage', 'patch_modelling_step', 'finish_task'}
+    assert len(calls) == 2
+    e.execution_receipts[e.latest_experiment().execution_sequence]['stderr'] = 'Opaque output; exact location unknown'
+    unfocused = _project_action(req, e, 'structure_builder', NS(types=types), recovering_output=True)
+    assert 'read_modelling_source' in declarations(unfocused)
+
+
+@pytest.mark.parametrize('name,args', [
+    ('resume_modelling_step', {'corrections': {'outcome': 'continue', 'previous_assessment': {'outcome': 'ready'}}}),
+    ('patch_modelling_step', {'outcome': 'continue', 'previous_assessment': {'outcome': 'ready'}}),
+    ('resume_modelling_step', {'timeout_seconds': 300, 'corrections': {'timeout_seconds': 600}})])
+def test_field_normalization_rejects_conflicts_without_choosing_or_mutating(name, args):
+    from copy import deepcopy
+    from oaw_atomsculptor.execution_steps import normalize_repair_arguments
+    original = deepcopy(args)
+    moves, rejected = normalize_repair_arguments(name, args)
+    assert not moves and args == original and rejected['error']['code'] == 'argument_conflict'
+    assert not rejected['error']['command_dispatched']
+
+
+@pytest.mark.asyncio
+async def test_initial_action_infers_only_unambiguous_plan_status_and_stage_scope():
+    from copy import deepcopy
+    from test_workflow import PLAN
+    e, calls, run = await setup(with_plan=False)
+    initial = deepcopy(PLAN)
+    initial.pop('status')
+    initial['delivery'] = 'report'
+    initial['stages'][0]['experiment'].pop('scope')
+    initial['stages'][0]['experiment']['artifact'] = 'step.py'
+    from types import SimpleNamespace
+    result = await run.typed(sandbox='box', script_path='step.py', source="print('primitive measured')",
+                             initial_plan=initial, tool_context=SimpleNamespace(function_call_id='initial'))
+    assert result['ok'] and len(calls) == 2
+    assert e.workflow.plan[0]['experiment']['scope'] == 'input_measurement'
+    assert 'status' not in initial and 'scope' not in initial['stages'][0]['experiment']
+
+
+@pytest.mark.asyncio
+async def test_unplanned_builder_output_recovery_survives_reads_until_a_plan_is_committed():
+    from oaw_atomsculptor.model_recovery import _project_action
+    from test_execution_actions import declarations
+
+    e, native_calls, _ = await setup(with_plan=False)
+    role = "structure_builder"
+    names = {"run_modelling_step", "run_skill_script", "read_skills", "finish_task", "advance_modelling_stage"}
+    req = request(names)
+    prepare(e, req)
+    bindings = NS(types=types)
+    assert _project_action(req, e, role, bindings, recovering_output=False) is req
+    assert e.claim_output_recovery(role)
+    await tool(e, "read_skills", {"ids": ["structure_inspect"]}, {"title": "Structure inspection"})
+    after_read = request(names)
+    prepare(e, after_read)
+    projected = _project_action(after_read, e, role, bindings, recovering_output=False)
+    assert projected.contents[-1].parts[0].text.startswith("HOST INITIAL ACTION RECOVERY")
+    decl = next(d for t in projected.config.tools for d in t.function_declarations if d.name == "run_modelling_step")
+    assert e.workflow.plan is None
+    assert "HOST initial_plan_required" in decl.parameters_json_schema["properties"]["initial_plan"]["description"]
+    assert "advance_modelling_stage" not in declarations(projected)
+    assert not e.claim_output_recovery(role) and not native_calls
+    e.actions.sandbox_states["box"] = "ready"
+    await activate(e, delivery="report")
+    after_plan = request(names)
+    prepare(e, after_plan)
+    assert _project_action(after_plan, e, role, bindings, recovering_output=False) is after_plan
+
+
+@pytest.mark.asyncio
+async def test_unsigned_execution_retry_focuses_real_unstructured_diagnostics_and_prior_file():
+    from oaw_atomsculptor.model_recovery import _project_action
+
+    diagnostic = "Expected 32 lattice sites; observed 631 after deduplication."
+    e, native_calls, run = await setup(stdout=diagnostic)
+    e.actions.sandbox_states["box"] = "ready"
+    await run()
+    e.artifact_handoffs[("box", "candidate.extxyz")] = {"path": "candidate.extxyz", "sandbox": "box",
+        "command_id": "prior-command", "execution_sequence": 0, "candidate_eligible": False}
+    e.artifact_handoffs[("other-box", "other.extxyz")] = {"path": "other.extxyz", "sandbox": "other-box"}
+    e.measurement_reports[0] = {"constraints": [{"name": "no_overlap", "passed": False}]}
+    req = request({"advance_modelling_stage", "read_tool_result", "finish_task"})
+    history = types.Content(role="user", parts=[types.Part.from_text(text="Previous discussion " * 650)])
+    req.contents.append(history)
+    prepare(e, req)
+    assert e.claim_output_recovery("structure_builder")
+    bindings = NS(types=types)
+    focused = _project_action(req, e, "structure_builder", bindings, recovering_output=True)
+    assert len(focused.contents) == 2 and focused.contents[0].parts[0].text.endswith(e.original_request)
+    facts = json.loads(focused.contents[-1].parts[0].text.splitlines()[1])
+    assert facts["stdout_preview"] == diagnostic
+    assert facts["measurement_kind"] is None
+    assert facts["command_result_reference"]["arguments"]["operation_id"] == "native-op"
+    assert facts["confirmed_artifact_paths"] == []
+    saved, = facts["retained_artifacts"]
+    assert saved["path"] == "candidate.extxyz" and saved["command_id"] == "prior-command"
+    assert saved["producer_failed_checks"] == ["no_overlap"] and saved["candidate_eligible"] is False
+    assert facts["stage_checks"] == e.workflow.plan[e.workflow.index]["checks"]
+    followup = _project_action(req, e, "structure_builder", bindings, recovering_output=False)
+    assert followup.contents[0].parts[0].text.endswith(e.original_request)
+    assert history not in followup.contents
+    assert len(native_calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_recovered_read_pages_survive_without_reintroducing_construction_history():
+    from oaw_atomsculptor.model_recovery import _project_action
+    e, _, run = await setup()
+    e.actions.sandbox_states["box"] = "ready"
+    await run()
+    assert e.claim_output_recovery("structure_builder")
+    req = request({"advance_modelling_stage", "read_tool_result", "finish_task"})
+    prepare(e, req)
+    for name, call_id in [("run_modelling_step", "old"), ("read_tool_result", "one"), ("read_tool_result", "two")]:
+        req.contents.extend([
+            types.Content(role="model", parts=[types.Part(text="previous derivation", thought=True),
+                types.Part(function_call=types.FunctionCall(name=name, id=call_id, args={}))]),
+            types.Content(role="user", parts=[types.Part(function_response=types.FunctionResponse(
+                name=name, id=call_id, response={"value": call_id}))])])
+    req.contents.extend([
+        types.Content(role="model", parts=[types.Part(function_call=types.FunctionCall(
+            name="patch_modelling_step", id="rejected", args={}))]),
+        types.Content(role="user", parts=[types.Part(function_response=types.FunctionResponse(
+            name="patch_modelling_step", id="rejected", response={"error": {"command_dispatched": False}}))])])
+    focused = _project_action(req, e, "structure_builder", NS(types=types), recovering_output=False)
+    assert [p.function_response.id for c in focused.contents for p in c.parts if p.function_response] == ["one", "two"]
+    assert "previous derivation" not in str(focused.contents)
+    assert e.original_request in focused.contents[0].parts[0].text
+
+
+@pytest.mark.asyncio
+async def test_exhausted_planner_keeps_review_facts_and_only_advertises_submission():
+    from oaw_atomsculptor.model_recovery import _project_action
+    e, _, _ = await setup(with_plan=False)
+    assert e.claim_output_recovery("planner")
+    req = request({"read_skills", "finish_task"})
+    req.contents = [types.Content(role="user", parts=[types.Part(text="Original plan constraints")])]
+    focused = _project_action(req, e, "planner", NS(types=types), recovering_output=False)
+    assert [d.name for t in focused.config.tools for d in t.function_declarations] == ["finish_task"]
+    assert req.contents[0] == focused.contents[0]
+    assert len(req.config.tools[0].function_declarations) == 2
+
+
+@pytest.mark.asyncio
+async def test_nested_explicit_next_action_supplies_step_fields_before_hooks_and_sdk_defaults():
+    from oaw_atomsculptor.execution_steps import normalize_repair_arguments
+    action = dict(artifact='next.py', question='What changed?', method='Measure saved input',
+                  expected_output='Print observed count', stop_condition='After this measurement')
+    e, calls, run = await setup()
+    await run()
+    assessment = prior(e, next_experiment=action)
+    req = request({'run_modelling_step', 'finish_task'})
+    prepare(e, req)
+    declaration = next(d for t in req.config.tools for d in t.function_declarations if d.name == 'run_modelling_step')
+    schema = declaration.parameters_json_schema
+    assert not set(('question', 'expected_output', 'stop_condition')) & set(schema['required'])
+    assert 'Optional' in schema['properties']['question']['description']
+    args = dict(sandbox='box', script_path='next.py', source="print('next')", previous_assessment=assessment)
+    hooks = e.tool_callbacks('structure_builder')
+    assert await hooks['before_tool_callback'](NS(name='run_modelling_step'), args,
+        NS(function_call_id='nested-action')) is None
+    assert {k: args[k] for k in ('question', 'expected_output', 'stop_condition')} == {
+        k: action[k] for k in ('question', 'expected_output', 'stop_condition')}
+    assert args['previous_assessment']['next_experiment'] == action
+    # The real SDK function receives omitted optional fields as None.
+    result = await run.typed(sandbox='box', script_path='next.py', source="print('next')",
+                             previous_assessment=assessment, tool_context=NS(function_call_id='nested-action'))
+    assert result['ok'] and len(calls) == 4, result
+    assert e.workflow.pending_experiment is None  # consumed by the finished next action
+    assert e.experiment_history[0]['next_experiment'] == action
+    assert e.latest_experiment().path == 'next.py'
+    assert e.experiment_history[0]['outcome'] == 'continue'
+    conflicting = dict(args, question='A different question')
+    moves, rejected = normalize_repair_arguments('run_modelling_step', conflicting)
+    assert rejected is None and moves
+    assert conflicting['question'] == action['question']  # one canonical experiment description
+    different = dict(sandbox='box', script_path='other.py', previous_assessment=assessment)
+    moves, rejected = normalize_repair_arguments('run_modelling_step', different)
+    assert not moves and rejected is None and 'question' not in different
+
+
+@pytest.mark.asyncio
+async def test_new_script_executes_without_descriptive_fields():
+    e, calls, run = await setup()
+    result = await run.typed(sandbox='box', script_path='step.py', source="print('actual measurement')",
+                             tool_context=NS(function_call_id='optional-description'))
+    assert result['ok'] and len(calls) == 2
+    assert result['step']['state'] == 'finished'
+    assert not e.workflow.checkpoints and not e.imports

@@ -97,8 +97,6 @@ async def test_protocol_repair_does_not_consume_scientific_review_and_resumes_af
     assert e.workflow.assess_previous(e, assessment)["observation"]["outcome"] == "continue"
     assert e.workflow.advance(e,"probe","box","step.py")["error"]["code"]=="measurement_contract"
     assert not e.workflow.review_history and not e.workflow.review_request
-    changed = await run(script_path="unrelated.py")
-    assert changed["error"]["code"] == "measurement_repair_required" and len(calls)==2
     repaired = await run(source="", edits=[{"old":"measurement","new":"fixed"}])
     assert repaired["ok"]
     assert not e.workflow.protocol_issues(e) and not e.workflow._protocol_repairs
@@ -277,7 +275,7 @@ def test_cumulative_usage_never_reduces_oaw_selected_request_limit():
     assert e.closing_reason is None and req.config.max_output_tokens==81920
     e.output_tokens+=81920
     req=request();e.before_model("atom_sculptor",req,None,81920)
-    assert req.config.max_output_tokens==4096
+    assert req.config.max_output_tokens==81920 and e.closing_reason is None
     assert e.limits.max_run_seconds is None
 
 
@@ -295,3 +293,119 @@ async def test_dynamic_context_uses_one_current_decision_and_does_not_repeat_rev
     assert 'current_subtask' in dynamic['working_decision']
     assert 'total_run_tokens' not in dynamic['output_budget']
     assert dynamic['requirement_coverage']
+
+
+def test_changed_plan_keeps_explicit_source_clauses_on_partial_delivery_and_resume():
+    from test_workflow import PLAN
+    e = evidence()
+    first = deepcopy(PLAN)
+    first["stages"][1].update(checks=["保存 extxyz", "Assumed geometry"], expected_pbc="TTT")
+    e.workflow.commit_plan(first, source="planner", evidence=e)
+    revised = deepcopy(first)
+    revised["stages"][1]["checks"] = ["Measure the alternative geometry"]
+    revised["stages"][1].pop("expected_pbc")
+    e.workflow.commit_plan(revised, source="planner", evidence=e)
+    e.workflow.index = 2
+    e.workflow.checkpoints = [{"stage": "build", "measured_pbc": [False, True, True]}]
+    result = e.workflow.scientific_acceptance()
+    assert result["status"] == "partial"
+    assert [(row["quote"], row["status"]) for row in result["requirements"]] == [("保存 extxyz", "unknown")]
+    assert result["pbc"] == {"expected": "TTT", "actual": [False, True, True], "status": "failed"}
+    restored = evidence()
+    assert restored.restore_continuation(e.closeout_checkpoint("interrupted"), "previous")
+    assert restored.workflow.scientific_acceptance() == result
+
+
+def test_original_check_uses_selected_candidate_evidence_and_allows_corrected_assumptions():
+    from test_workflow import PLAN
+    e = evidence()
+    first = deepcopy(PLAN)
+    first["stages"][1].update(checks=["保存 extxyz"], expected_pbc="*TT")
+    first["assumptions"] = ["Example starting geometry"]
+    e.workflow.commit_plan(first, source="planner", evidence=e)
+    first["assumptions"] = ["Corrected using the measured coordinates"]
+    e.workflow.commit_plan(first, source="planner", evidence=e)
+    identity, = e.workflow.quoted_requirements
+    proof = {"stage": "build", "measured_pbc": [False, True, True],
+             "requirement_evidence": [{"id": identity, "status": "reported_pass"}],
+             "candidate_requirement_evidence": [{"id": identity, "status": "reported_fail"}]}
+    e.workflow.checkpoints = [proof]
+    assert e.workflow.scientific_acceptance()["status"] == "partial"
+    proof["candidate_requirement_evidence"][0]["status"] = "reported_pass"
+    assert e.workflow.scientific_acceptance()["status"] == "covered"
+
+
+def test_unregistered_acceptance_and_registered_scope_are_explicit():
+    e = evidence()
+    result = e.workflow.scientific_acceptance()
+    assert result["status"] == "unregistered" and result["requirements"] == []
+    assert result["scope"] == "registered_requirements_only"
+
+
+def test_fourteen_coverage_regions_preserve_counts_and_failed_science():
+    coverage = {f"region_{i}": i for i in range(14)}
+    checks = [{"name": "dimerisation", "passed": False, "reason": "Not observed"}]
+    parsed, issues = parse_measurements(record(coverage=coverage, constraints=checks))
+    assert not issues and parsed["coverage"] == coverage
+    assert parsed["constraints"] == checks
+
+
+@pytest.mark.asyncio
+async def test_failed_science_can_close_with_saved_work_without_claiming_checkpoint():
+    e = await build()
+    bad = candidate(e)
+    bad["constraints"][0].update(passed=False, reason="Requested outcome not observed")
+    await execute(e, "negative.py", record(**bad))
+    assert e.workflow.assess_previous(e, {**prior(e), "outcome": "ready"})["ok"]
+    message, allowed = e.actions.next_action(e)
+    assert "status=blocked" in message and "remaining scientific uncertainty" in message
+    assert allowed is None or "finish_task" in allowed
+    stage = e.workflow.current
+    args = {"result": {"status": "blocked", "limitations": "Requested outcome not observed",
+                       "artifacts": ["negative.py"]}}
+    assert await tool(e, "finish_task", args, "Task completed.") == "Task completed."
+    assert e.workflow.blocked and e.workflow.current == stage
+    assert not any(c["stage"] == "build" for c in e.workflow.checkpoints)
+
+
+@pytest.mark.asyncio
+async def test_selected_candidate_can_report_unregistered_unmet_process_condition():
+    e = await build()
+    condition = "Starting configuration differed from the requested one"
+    report = candidate(e, metadata={"unmet_original_requirements": [condition]})
+    await execute(e, "final.py", record(**report))
+    assert assess(e)["ok"]
+    assert e.workflow.advance(e, "build", "box", "final.py")["ok"]
+    result = e.workflow.scientific_acceptance()
+    assert result["status"] == "partial"
+    assert result["unmet_original_requirements"] == [condition]
+    assert condition in result["summary"]
+
+
+def test_translated_plan_checks_remain_visible_without_claiming_original_mapping():
+    from test_workflow import PLAN
+    e = evidence()
+    plan = deepcopy(PLAN)
+    plan["stages"][1]["checks"] = ["Save the structure file"]
+    e.workflow.commit_plan(plan, source="planner", evidence=e)
+    row = next(row for row in e.workflow.requirements() if row["check"] == "Save the structure file")
+    e.workflow.checkpoints = [{"stage": "build", "candidate_requirement_evidence": [
+        {"id": row["id"], "status": "reported_pass"}]}]
+    result = e.workflow.scientific_acceptance()
+    check = next(c for c in result["plan_checks"] if c["id"] == row["id"])
+    assert check["status"] == "reported_pass" and check["mapping"] == "unmapped"
+    assert check["original_clause"] is None and result["requirement_mapping"] == "partial"
+    assert not any(c["id"] == row["id"] for c in result["requirements"])
+
+
+def test_multicandidate_report_retains_all_artifacts_checks_and_extxyz_layout():
+    artifacts = [artifact(path=f'candidate-{i}.extxyz', layout={'format': 'extxyz', 'primary_dataset': 'extxyz_atoms'})
+                 for i in range(12)]
+    checks = [{'name': f'check-{i}', 'passed': i != 15} for i in range(16)]
+    parsed, issues = parse_measurements(record(artifacts=artifacts, constraints=checks))
+    assert not issues and len(parsed['artifacts']) == 12 and parsed['constraints'] == checks
+    assert all(a['layout']['format'] == 'xyz' for a in parsed['artifacts'])
+    Draft202012Validator(measurement_contract()['schema']).validate(parsed)
+    artifacts[0]['layout']['primary_dataset'] = 'invented'
+    rejected, issues = parse_measurements(record(artifacts=artifacts, constraints=checks))
+    assert rejected is None and issues

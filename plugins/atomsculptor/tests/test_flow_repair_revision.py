@@ -12,8 +12,8 @@ from oaw_atomsculptor.workflow import validate_plan
 from test_execution_actions import prepare, request, declarations
 from test_execution_steps import setup, prior
 from test_workflow import tool, PLAN
-from backend.tests.test_skill_runtime import runtime_client, setup_skill
-from backend.tests.conftest import desktop_test_client_peer
+from backend.tests.test_skill_runtime import runtime_client as runtime_client, setup_skill
+from backend.tests.conftest import desktop_test_client_peer as desktop_test_client_peer
 
 
 def test_composite_step_prepares_empty_script_directory_using_real_native_files(runtime_client):
@@ -50,7 +50,6 @@ def test_composite_step_prepares_empty_script_directory_using_real_native_files(
 @pytest.mark.parametrize('save_kind', ['validation', 'permission', 'transport'])
 @pytest.mark.parametrize('helper', [False, True])
 async def test_only_definite_native_save_rejection_retains_the_unexecuted_proposal(save_kind, helper):
-    import hashlib
     from backend.agents.models import ScopedToolDefinition
     from backend.errors import ResourceValidationError, PermissionDeniedError
     from test_workflow import evidence, activate
@@ -77,7 +76,7 @@ async def test_only_definite_native_save_rejection_retains_the_unexecuted_propos
     if save_kind == 'transport':
         assert recovery is None
         return
-    assert recovery and not recovery['command_dispatched'] and not recovery['submitted_changes_saved']
+    assert recovery and not recovery['command_dispatched'] and not recovery['sandbox_write_committed']
     resumed = await e.steps.resume(e, definitions, native, asyncio.Event(), call_id='resume',
         subtask_id=recovery['subtask_id'], 
         script_path=recovery['expected_script_path'], reason='Native save is now available')
@@ -108,7 +107,7 @@ async def test_metric_printed_before_a_code_failure_cannot_trigger_method_stagna
     assert e.workflow.assess_previous(e,prior(e))['ok']
     await run(script_path='build.py', source='', 
               edits=[{'old':'measurement','new':'repaired'}])
-    assert e.workflow.host_signal is None and e.workflow.local_repair(e)
+    assert e.workflow.host_signal is None and e.workflow.recovery["category"] == "execution_repair"
     assert not e.workflow.checkpoints
 
 
@@ -119,7 +118,7 @@ async def test_code_failure_supports_explicit_rewrite_and_model_chosen_review():
     req = request({'run_modelling_step','patch_modelling_step','rewrite_modelling_step','rerun_modelling_step',
                    'advance_modelling_stage','finish_task','read_modelling_source'})
     prepare(e, req)
-    assert 'patch_modelling_step' in declarations(req) and 'run_modelling_step' not in declarations(req)
+    assert {'patch_modelling_step', 'run_modelling_step'} <= declarations(req)
     rewrite = next(d for t in req.config.tools for d in t.function_declarations if d.name == 'rewrite_modelling_step')
     assert 'source' in rewrite.parameters_json_schema['required']
     assert 'rewrite_reason' not in rewrite.parameters_json_schema['required']
@@ -177,15 +176,17 @@ async def test_incremental_revision_rejects_invalid_changes_atomically(change):
 
 
 @pytest.mark.asyncio
-async def test_review_schema_offers_only_remaining_stages_and_real_dependency_ids():
+async def test_review_catalog_keeps_shared_schema_and_validates_native_dependencies():
     e=await ready_for_review()
     req=request({'finish_task'});e.before_model('planner',req,NS(types=types),81920)
     schema=req.config.tools[0].function_declarations[0].parameters_json_schema
     Draft202012Validator.check_schema(schema)
     root=schema['properties']['result'];stage=root['properties']['stages']['items']
-    assert stage['properties']['id']['enum']==['build','deliver']
+    assert stage['properties']['id']['enum']==['probe','build','deliver']
+    assert e.workflow.current == 'build'  # host review validation preserves completed probe
     native_id=e.workflow.checkpoints[0]['subtask_id']
-    assert native_id in stage['properties']['experiment']['properties']['depends_on']['items']['enum']
+    assert stage['properties']['experiment']['properties']['depends_on']['items']['type'] == 'string'
+    assert native_id in {c['subtask_id'] for c in e.workflow.checkpoints}
     assert Draft202012Validator(schema).is_valid({'result':{'status':'planned','plan_revision':1,'stages':[{'id':'build'}]}})
     action={**e.workflow.plan[1]['experiment'],'depends_on':[native_id],'evidence_refs':['execution:1']}
     assert e.workflow.validate_dependencies(action,e,'box') is None

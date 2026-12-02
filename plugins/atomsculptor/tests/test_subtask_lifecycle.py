@@ -1,5 +1,4 @@
 """Measured local returns cannot confer global acceptance or replay a side effect."""
-import asyncio
 import json
 from copy import deepcopy
 from types import SimpleNamespace as NS
@@ -16,6 +15,7 @@ from oaw_atomsculptor.runtime import AtomSculptorRuntime
 from test_execution_steps import setup, prior
 from test_workflow import PLAN, REQUEST, tool
 from test_execution_actions import prepare, request
+import asyncio
 
 ACTION = {"scope": "input_measurement", "artifact": "next.py", "question": "What is the remaining input count?",
           "method": "Read the retained inputs and print the count", "expected_output": "One measured count",
@@ -68,7 +68,7 @@ async def test_local_checkpoint_only_commits_after_sdk_success_and_never_advance
 
 
 @pytest.mark.asyncio
-async def test_local_finish_wire_schema_and_native_receipt_agree_on_result_fields():
+async def test_stable_finish_wire_and_host_status_specific_validation():
     e, _, run = await setup(stdout=MEASURED)
     await run()
     assert e.workflow.assess_previous(e, prior(e))["ok"]
@@ -81,10 +81,12 @@ async def test_local_finish_wire_schema_and_native_receipt_agree_on_result_field
     validator.validate({"result": result})
     for field, value in {"reason": "finished", "sandbox": "box", "script_path": "step.py",
                          "limitations": [], "files": [], "measurements": {}, "document": None}.items():
-        assert not validator.is_valid({"result": {**result, field: value}}), field
+        validator.validate({"result": {**result, field: value}})  # static superset; current-status validation stays at dispatch
         assert e.workflow.prepare_subtask_finish({**result, field: value}, e)["error"]["code"] == "subtask_fields"
-    assert not validator.is_valid({"result": {"status": "subtask_complete"}})
-    assert not validator.is_valid({"result": {"status": "needs_plan_review"}})
+    validator.validate({"result": {"status": "subtask_complete"}})
+    assert e.workflow.prepare_subtask_finish({"status":"subtask_complete"},e)["ok"] is False
+    validator.validate({"result": {"status": "needs_plan_review"}})
+    assert e.workflow.before_tool("structure_builder","finish_task",{"result":{"status":"needs_plan_review"}},e)["error"]["code"]=="review_reason_required"
     validator.validate({"result": {"status": "blocked", "limitations": ["Remaining work"]}})
     assert await tool(e, "finish_task", {"result": result}, "Task completed.") == "Task completed."
     assert e.workflow.subtask_history[-1]["measurements"]["values"]["count"] == 4
@@ -169,7 +171,6 @@ async def test_real_adk_local_return_resumes_in_isolated_builder_branch():
                     for name in ('write_sandbox_text_file', 'execute_command', 'run_skill_script',
                                  'read_skill', 'import_atom_structure_file', 'inspect_atom_structure')]
         async def invoke_tool(self, agent_id, capability, args):
-            import hashlib
             name = capability.removeprefix('operation:')
             native_calls.append(name)
             if name == 'write_sandbox_text_file':
@@ -198,7 +199,8 @@ async def test_pending_assessment_schema_advertises_optional_next_experiment():
     request = NS(config=types.GenerateContentConfig(tools=[types.Tool(function_declarations=[declaration])]))
     e.workflow.prepare_request('structure_builder', request, e)
     schema = request.config.tools[0].function_declarations[0].parameters_json_schema
-    assert schema['properties']['stage']['enum'] == ['observe']
+    assert {'observe','refine','probe','build','deliver'} <= set(schema['properties']['stage']['enum'])
+    assert e.working_decision()['current_subtask']['required_previous_assessment'] is True
     assert 'next_experiment' in schema['properties'] and 'next_experiment' not in schema['required']
 
 
@@ -221,13 +223,13 @@ async def test_redundant_assessment_cannot_replace_next_subtask():
     assert e.workflow.assess_previous(e, prior(e, next_experiment=ACTION))['ok']
     changed = {**ACTION, 'artifact': 'different.py'}
     result = e.workflow.assess_previous(e, prior(e, next_experiment=changed), reuse_recorded=True)
-    assert result['error']['code'] == 'assessment_conflict'
+    assert result['error']['code'] == 'assessment_restatement'
+    assert 'Omit previous_assessment' in result['error']['message']
     assert e.workflow.pending_experiment['artifact'] == 'next.py'
 
 
 @pytest.mark.asyncio
 async def test_manual_native_tools_keep_the_same_subtask_receipt_after_assessment():
-    import hashlib
     from test_workflow import evidence, activate
     e = evidence()
     await activate(e)

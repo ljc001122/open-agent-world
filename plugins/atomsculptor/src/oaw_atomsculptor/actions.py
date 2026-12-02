@@ -21,6 +21,25 @@ READ_DEPENDENCIES = {"read_tool_result", "read_modelling_source", "read_skill", 
                      "list_toolbox_members", "inspect_sandbox", "list_sandbox_files", "read_sandbox_file", "inspect_atom_structure", "observe_atom_structure"}
 
 
+# Role scoping only. OAW still checks native authorization at invocation time.
+DELIVERY_NATIVE_TOOLS = READ_DEPENDENCIES | {
+    "publish_artifact", "materialize_artifact", "stage_atom_structure_file",
+    "import_atom_structure_file", "run_skill_script", "write_sandbox_text_file", "execute_command",
+    "wait_sandbox_operation", "cancel_command"}
+BUILDER_NATIVE_TOOLS = DELIVERY_NATIVE_TOOLS | {
+    "replace_atom_structure", "build_atom_supercell", "record_interface_candidates",
+    "start_sandbox", "execute_command", "install_python_packages", "copy_skill_resource",
+    "inspect_environment_profile", "read_compute_target", "submit_background_job",
+    "attach_background_job", "inspect_background_jobs", "wait_background_jobs", "control_background_job"}
+
+
+BUILD_PHASE_TOOLS = READ_DEPENDENCIES | {
+    "run_modelling_step", "patch_modelling_step", "rewrite_modelling_step", "rerun_modelling_step", "resume_modelling_step",
+    "advance_modelling_stage", "finish_task", "validate_modelling_artifact",
+    "write_sandbox_text_file", "execute_command", "run_skill_script", "wait_sandbox_operation", "cancel_command",
+    "start_sandbox", "install_python_packages", "copy_skill_resource"}
+
+
 def inline_python(argv):
     """Recognize direct Python -c only; never infer computation from a shell."""
     entry = python_entrypoint(argv)
@@ -32,6 +51,7 @@ def inline_python(argv):
 class ExecutionActions:
     def __init__(self):
         self.sandbox_states = {}
+        self.sandbox_contexts = {}
         self.progress_key = None
         self.requests_without_progress = 0
         self.last_action = None
@@ -106,8 +126,42 @@ class ExecutionActions:
                     ". Inspect the scoped native result/file references in HOST continuation or report blocked. "
                     "Do not overwrite the saved script or replay unresolved commands.",
                     {"finish_task"} | ((READ_DEPENDENCIES | {"wait_sandbox_operation"}) & names))
+        pending_checks = {target: receipt["readback_check"] for target, receipt in evidence.delivery_receipts.items()
+                          if receipt.get("readback_check", {}).get("status") != "reported_pass"
+                          and receipt.get("readback_check")
+                          and evidence.confirmed.get(target) == receipt.get("revision")}
+        if pending_checks and workflow.current == "deliver":
+            if any(check.get("phase") == "conversion" for check in pending_checks.values()):
+                return ("Native document conversion failed before the read-back checker ran: "
+                        + json.dumps(pending_checks, ensure_ascii=False)
+                        + ". Report finish_task status=blocked with this dependency receipt and retained revision. "
+                        "Do not rewrite the checker, edit the candidate, or repeat import to repair the converter.",
+                        {"finish_task"} | (READ_DEPENDENCIES & names))
+            summary = {target: {k: value for k, value in check.items() if k in {
+                "revision", "script", "script_version", "status", "command_id"}} |
+                {"failed_checks": [key for key, value in check.get("checks", {}).items() if value is False]}
+                for target, check in pending_checks.items()}
+            return ("Import/read-back confirmed; requested checks need attention: " + json.dumps(summary, ensure_ascii=False)
+                    + ". If the checker implementation is wrong, correct its saved source and retry run_delivery_step. "
+                    "For a real structure defect use reopen_modelling_build(reason=...) to repair and execute code, then validate/deliver again. "
+                    "To reselect an existing candidate, use advance_modelling_stage(stage='refine', sandbox, structure_path, reason, target after import); "
+                    "validate_modelling_artifact is available if that file lacks independent validation. "
+                    "Unchanged failed checks reuse their receipt, not a new execution. Read the failure-first diagnostics and values in the tool preview; use its native_invocation_id with /readback_check/values or /execution/stderr for omitted details.",
+                    {"run_delivery_step", "advance_modelling_stage", "validate_modelling_artifact", "reopen_modelling_build",
+                     "write_sandbox_text_file", "finish_task"} | (READ_DEPENDENCIES & names))
         if workflow.current == "complete":
-            return "All workflow checkpoints are complete. Report the actual saved artifacts and confirmed revision with finish_task; do not execute or import again.", {"finish_task"}
+            allowed = {"finish_task"} | ((READ_DEPENDENCIES | {"publish_artifact"}) & names)
+            if not workflow.builder_closed:
+                allowed |= {"advance_modelling_stage", "validate_modelling_artifact"}
+            if not workflow.builder_closed:
+                allowed.add("reopen_modelling_build")
+            return ("The current delivery is confirmed. Finish with actual outputs when all requested deliveries are satisfied. "
+                    "To correct the displayed file or deliver another existing candidate before finishing this task, validate it if needed, then use advance_modelling_stage(stage='refine', sandbox, structure_path, target, reason). This reopens delivery only; do not rerun construction. "
+                    "If an unmet declaration is actually a deferred delivery, method limitation or mistaken derived check, "
+                    "classify it with refine/requirement_updates only when HOST build checkpoints contain that exact saved unmet statement. "
+                    "Ordinary file delivery means saved workspace paths. Publish through the authorized publish_artifact "
+                    "only when the user explicitly requests an attachment or download; publication does not reopen modelling. "
+                    "If an observed structure defect still prevents this active task's completion, explicitly use reopen_modelling_build(reason=...); prior checkpoints and native versions remain history.", allowed)
         if evidence.closing_reason:
             return ("Run budget closeout: finish_task with actual status=blocked/failed, saved paths, last receipts "
                     "and unmet checks. Do not start another experiment or derivation.", {"finish_task"})
@@ -135,7 +189,12 @@ class ExecutionActions:
         issue = evidence.delivery_issue
         if issue:
             if issue.get("terminal"):
-                return "The delivery Skill rejected the host CLI contract before computation. finish_task with status=blocked/failed and the exact interface error; preserve the validated file and native receipts.", {"finish_task"}
+                return (issue["message"] + " Use finish_task with status=blocked/failed and preserve the native receipts.",
+                        {"finish_task"})
+            if issue.get("code") == "delivery_resume_import":
+                return ("Retry run_delivery_step with the same arguments. It will reuse validation and conversion "
+                        "receipts that are still current, then inspect the target before import.",
+                        exits | {"run_delivery_step"})
             return ("Correct only the delivery argument fields: " + json.dumps(issue.get("issues", [])) +
                     ". Use declared snake_case keys and JSON values. Omit validate to reuse the existing build validation; no new modelling script is needed.", exits | {"run_delivery_step"})
         latest = evidence.latest_experiment()
@@ -150,13 +209,31 @@ class ExecutionActions:
         observation = evidence.experiment_observations.get(latest.execution_sequence) if latest else None
         if observation and observation["plan_revision"] == workflow.plan_revision:
             if observation["outcome"] == "needs_plan_review":
-                return "Your recorded assessment requests Planner review. Return its evidence through finish_task status=needs_plan_review.", {"finish_task"}
+                return "Your recorded assessment requests Planner review. Return finish_task result={status: needs_plan_review, reason: <the measured contradiction>}; retain actual execution evidence. An erroneous decision can be corrected explicitly with advance_modelling_stage(stage=refine, outcome, assumption_invalid, reason).", {"finish_task", "advance_modelling_stage"}
             if observation["outcome"] == "blocked":
                 return "Your recorded assessment reports a blocker. Return it through finish_task status=blocked with retained artifacts.", {"finish_task"}
+        recovery = evidence.steps.target_recovery(evidence)
+        if recovery and recovery.get("removed_fields"):
+            return ("Retained argument cleanup: " + json.dumps(recovery, ensure_ascii=False) +
+                    ". Call resume_modelling_step for the already cleaned retained action with its subtask_id and script_path. "
+                    "Do not add an assessment unless HOST required_previous_assessment is true.",
+                    exits | {"resume_modelling_step"} | (READ_DEPENDENCIES & names))
+        if recovery:
+            return ("Retained execution-field correction only: " + json.dumps(recovery, ensure_ascii=False) +
+                    ". Call resume_modelling_step with these IDs, a single corrected script_path. A reason is optional. "
+                    "Follow input_recovery first when receipts are missing; unchanged resubmission cannot create a receipt. "
+                    "Supply corrections only for rejected fields. If HOST required_previous_assessment is true, include corrections.previous_assessment with outcome; omit an already recorded assessment. "
+                    "Use expected_script_path to correct the submitted action; an unexecuted LOCAL subtask's filename "
+                    "may instead be explicitly corrected. The rejected action is retained in host memory; "
+                    "it saved no changes and dispatched no command. "
+                    "Do not resend source or guess execution_scope/receipt fields. If an input is actually absent, "
+                    "use advance_modelling_stage(stage='refine', sandbox=..., reason=..., next_experiment=...) "
+                    "to select its producer first; the consumer has not executed.",
+                    {"resume_modelling_step", "finish_task", "advance_modelling_stage"} | (READ_DEPENDENCIES & names))
         protocol = workflow.protocol_issues(evidence)
         if protocol:
             return ("Measurement protocol repair in Builder: " + json.dumps(protocol, ensure_ascii=False) +
-                    " Patch only the producer's output fields, reusing saved calculation results. If metadata.oaw_report_file "
+                    " Repair the producer's output fields with a saved reporting branch, or execute the scheduled verifier using retained files. Invalid envelopes cannot complete a checkpoint. Reuse saved calculation results. If metadata.oaw_report_file "
                     "exists, load that native report in the producer's reporting branch and re-emit it; use argv to skip "
                     "the scientific calculation. Preserve measured values and failed checks; missing scientific facts need execution. "
                     "Use HOST measurement_contract, not guesses about wrappers or invented objectives. "
@@ -166,18 +243,16 @@ class ExecutionActions:
         if (feedback and feedback.get("role") == "structure_builder" and feedback.get("plan_revision") == workflow.plan_revision
                 and feedback["kind"] in {"plan_review", "workflow_blocked"}):
             status = "needs_plan_review" if feedback["kind"] == "plan_review" else "blocked"
-            return (feedback["message"] + f" Return finish_task status={status} with the current native execution. "
+            return (feedback["message"] + f" Return finish_task result with status={status}, reason describing the measured contradiction/blocker, and the current native execution. "
                     "Preserve the original assessment and saved source; do not dispatch another experiment.", {"finish_task"})
-        recovery = evidence.steps.target_recovery(evidence)
-        if recovery:
-            return ("Retained execution-field correction only: " + json.dumps(recovery, ensure_ascii=False) +
-                    ". Call resume_modelling_step with these IDs, a single corrected script_path. A reason is optional. "
-                    "Supply corrections only for rejected execution fields or previous_assessment. "
-                    "Use expected_script_path to correct the submitted action; an unexecuted LOCAL subtask's filename "
-                    "may instead be explicitly corrected. The rejected action is retained in host memory; "
-                    "it saved no changes and dispatched no command. "
-                    "Do not resend source, change the scientific question, or guess execution_scope/receipt fields.",
-                    {"resume_modelling_step", "finish_task"} | (READ_DEPENDENCIES & names))
+        if workflow.input_repair_pending(evidence) and workflow.can_refine(evidence):
+            return ("The current consumer is blocked on missing input receipts. Use advance_modelling_stage "
+                    "with stage='refine', sandbox, reason and next_experiment to schedule the producer or "
+                    "a report-only registration step FIRST. Its input_paths must contain only already registered "
+                    "dependencies, not the file it will register. Saved consumer source and stage checks are retained. "
+                    "After the producer succeeds, assess it and schedule the consumer with next_experiment. "
+                    "Do not rerun the blocked consumer or recompute geometry just to register a saved report.",
+                    {"advance_modelling_stage", "finish_task"} | (READ_DEPENDENCIES & names))
         if (feedback and feedback.get("role") == "structure_builder" and feedback.get("plan_revision") == workflow.plan_revision
                 and feedback.get("code") == "subtask_contract"):
             retry = feedback["tool"] if feedback["tool"] in {"advance_modelling_stage", "finish_task"} else "advance_modelling_stage"
@@ -187,10 +262,12 @@ class ExecutionActions:
                     {retry, "finish_task"} | (READ_DEPENDENCIES & names))
         issue = evidence.steps.argument_issue
         if issue:
-            return (f"Tool argument correction only: {issue['retry_tool']} needs fields {issue['fields']}. "
-                    f"Required fields: {issue['required_fields']}. Put actual source/edits in the tool JSON. "
-                    "No new script ran; do not replan, derive numerical results, or repeat code in thoughts.",
-                    exits | {"run_modelling_step"})
+            return (f"Tool argument correction only: {issue.get('retry_tool', 'run_modelling_step')} needs fields {issue.get('fields', [])}. "
+                    f"Required fields: {issue.get('required_fields', [])}. Put actual source/edits in the tool JSON. "
+                    "No new script ran. For an existing saved script, choose patch_modelling_step "
+                    "with exact edits or rerun_modelling_step with its saved path. "
+                    "A new/rewrite action needs its own source; do not put code only in thoughts.",
+                    exits | {issue.get("retry_tool", "run_modelling_step"), "run_modelling_step", "patch_modelling_step", "rerun_modelling_step"})
         if workflow.probe_ready(evidence):
             return ("The current input checks have reported pass evidence. This does not change your assessment. "
                     "Choose ready to advance the input checkpoint, continue with a justified input experiment, "
@@ -207,7 +284,7 @@ class ExecutionActions:
                     "for these receipts; further scientific work needs a justified remaining question.", None)
         if ready is not None:
             measured = evidence.measurement_reports.get(ready.execution_sequence, {})
-            paths = workflow.execution_artifact_paths(evidence, ready)
+            paths = workflow.checkpoint_candidate_paths(evidence, ready)
             if not paths and not workflow.uses_measurement_contract(evidence):
                 paths = [path for (box, path), output in evidence.outputs.items()
                          if box == ready.sandbox and output.get("phase") == "validated"
@@ -223,20 +300,24 @@ class ExecutionActions:
                 return ("The current assessment is already ready and its checkpoint evidence is present. Call " +
                         advance + ". Reuse the recorded assessment; do not return subtask_complete or repeat computation.", None)
             issue = checked["error"]
+            if issue["code"] == "requirement_artifact" and issue.get("actual"):
+                return ("The selected path is not bound to the assessed execution. Current native paths: " +
+                        json.dumps(issue["artifact_paths"], ensure_ascii=False) +
+                        ". Select the intended candidate version using the saved comparison. If the winner "
+                        "has no eligible binding, report the missing evidence before attempting validation.", None)
             if issue["code"] == "validation_required" and structure_path:
                 return ("The current assessment is already ready. Independently validate the bound candidate " +
                         json.dumps(structure_path) + " with validate_modelling_artifact and task-appropriate checks, then call " +
                         advance + ". Do not resubmit the assessment or return subtask_complete.", None)
+            if issue["code"] == "candidate_constraints":
+                return (json.dumps(issue["evidence_issues"], ensure_ascii=False) + ". " +
+                        issue["recovery"]["next_action"], None)
             return ("The current assessment is already ready, but its checkpoint needs this correction: " +
                     json.dumps(issue, ensure_ascii=False) + ". Correct only the indicated evidence or argument, then use " +
                     advance + ". Keep the recorded assessment; subtask_complete requires outcome=continue.", None)
         if workflow.current in {"probe", "build"}:
-            if not self.sandbox_states and "inspect_sandbox" in names:
-                if for_request:
-                    self.preparation_tool = "inspect_sandbox"
-                return "Inspect the authorized Sandbox state before the current action.", {"inspect_sandbox", "finish_task"}
             unavailable = [(box, state) for box, state in self.sandbox_states.items() if state not in {"ready", "running"}]
-            if unavailable and not any(state in {"ready", "running"} for state in self.sandbox_states.values()):
+            if len(self.sandbox_states) == 1 and unavailable:
                 box, state = unavailable[0]
                 if "start_sandbox" not in names:
                     evidence.stop(f"Sandbox {box} is {state}; connect Execute + Start/Stop or start it from its card")
@@ -253,10 +334,10 @@ class ExecutionActions:
                     "The stage checks are final acceptance. If the method spans several computations, save and execute "
                     "the next useful intermediate at this target; compute the first unresolved quantity in code "
                     "and leave choices that depend on it until its result. A partial saved result need not pass all stage checks. "
-                    "Before any source is saved, stage=refine with reason and next_experiment can narrow this action "
+                    "If this action has no saved source, stage=refine with reason and next_experiment can narrow it "
                     "without claiming a failed execution or changing acceptance. A finite construction may finish directly.", None)
         observation = evidence.experiment_observations.get(latest.execution_sequence) if latest else None
-        if latest and (observation is None or observation["plan_revision"] != workflow.plan_revision):
+        if workflow.current in {"probe", "build"} and latest and (observation is None or observation["plan_revision"] != workflow.plan_revision):
             from .measurements import constraint_failures
             measured = evidence.measurement_reports.get(latest.execution_sequence, {})
             checks = [row for row in workflow.requirement_coverage(evidence, execution=latest)
@@ -264,15 +345,24 @@ class ExecutionActions:
             if (workflow.current == "build" and latest.exit_code == 0
                     and measured.get("kind") == "candidate" and not constraint_failures(measured)
                     and checks and all(row["status"] == "reported_pass" for row in checks)):
-                paths = workflow.execution_artifact_paths(evidence, latest)
+                paths = workflow.checkpoint_candidate_paths(evidence, latest)
                 return ("The execution returned a saved candidate with all current build checks reported pass. "
                         "Briefly assess the actual output with advance_modelling_stage(stage='observe', "
-                        "hypothesis=..., measurement=..., outcome=..., next_step=...). "
+                        "outcome=...). Add assessment text only for additional context. "
                         "Choose ready only if justified; independent validation remains required. "
                         "Current artifact paths: " + json.dumps(paths) + ". Reuse this execution; "
                         "do not create another verifier or construction step merely to record the assessment. "
-                        "If the reported result has a real unresolved failure, explain it and choose a repair or review.",
+                        "For a search, compare measured coverage with the requested comparison and any explicit "
+                        "completeness requirement. If covered, validate the best measured candidate and report the "
+                        "search scope. Expand for a specific remaining requirement or a measured defect affecting selection.",
                         exits | {"run_modelling_step"})
+            receipt = evidence.execution_receipts.get(latest.execution_sequence, {})
+            if receipt.get("timed_out") or receipt.get("cancelled"):
+                return (f"Execution {latest.sandbox}/{latest.path} ended by timeout/cancellation. "
+                    + ("Only partial stdout/stderr was captured. " if receipt.get("stdout") or receipt.get("stderr") else "No stdout/stderr was captured; measurement and search progress are unknown. ")
+                    + "Inspect saved workspace files and native saved_outputs before choosing a repair or a bounded continuation. "
+                    "Do not infer convergence, completion or a missing file from empty output. Native termination is confirmed; do not replay unchanged work.",
+                    exits | READ_DEPENDENCIES | {"run_modelling_step", "patch_modelling_step", "rewrite_modelling_step"})
             if evidence.steps.available:
                 return (f"Use returned facts from {latest.path} (command_id={latest.command_id}) for ONE next code action, "
                         "combining its brief previous_assessment with the new/patch/rewrite/rerun tool. "
@@ -287,15 +377,25 @@ class ExecutionActions:
                         "when measured evidence contradicts the method. To finish a stage or request review without "
                         "new code, use advance_modelling_stage or finish_task.", exits | {"run_modelling_step"})
             return (f"Assess the finished experiment {latest.path} with advance_modelling_stage(stage='observe', "
-                    f"sandbox='{latest.sandbox}', script_path='{latest.path}', hypothesis=..., measurement=..., "
-                    "outcome='continue'/'ready'/'needs_plan_review'/'blocked', next_step=...). "
+                    "outcome='continue'/'ready'/'needs_plan_review'/'blocked'). "
+                    "Add assessment text only for facts not already recorded. "
                     "Use actual stdout/stderr; exit_code=0 alone does not prove the hypothesis. "
                     "Keep this assessment brief. Do no new topology derivation before recording it.", exits)
         if workflow.current == "deliver":
+            delivery_tools = (DELIVERY_NATIVE_TOOLS & names) | exits | {
+                "validate_modelling_artifact", "reopen_modelling_build"}
+            if workflow.delivery != "document":
+                return (f"The committed delivery mode is {workflow.delivery}. Complete its remaining file/report checks using the authorized native tools, "
+                    "then advance_modelling_stage(stage='deliver') and finish_task with the actual outputs and limitations. "
+                    "For a structure repair use reopen_modelling_build(reason=...). To reselect a saved independently validated candidate use stage='refine' with sandbox, structure_path and reason. "
+                    "Document import is not required for this mode. If the original request requires a Structure write-back, "
+                    "correct only delivery with advance_modelling_stage(stage='refine', delivery='document', reason=...) first. "
+                    "The build checkpoint and saved candidate remain valid; do not regenerate or revalidate to correct this field.", delivery_tools)
+            delivery_tools.add("run_delivery_step")
             return ("Deliver the validated candidate with ONE run_delivery_step action: it validates that exact file "
                     "with explicit acceptance parameters, converts it, imports with a fresh revision and reads back, "
-                    "checking each native receipt. Use the ordinary tools only for a step the composite cannot express.",
-                    None)
+                    "checking each native receipt. To select another saved candidate use advance_modelling_stage(stage='refine', sandbox, structure_path, reason); independently validate it with validate_modelling_artifact if needed. For a real structure defect use reopen_modelling_build(reason=...).",
+                    delivery_tools)
         # A successful probe is not a build result. Unexecuted versions still
         # need execution, including a reused artifact after a stage transition.
         scripts = [item for item in evidence.scripts.values()
@@ -325,7 +425,7 @@ class ExecutionActions:
             action = workflow.pending_experiment or workflow.plan[workflow.index]["experiment"]
             refine = (" If the first action bundles dependent results, call advance_modelling_stage(stage='refine') "
                       "with one executable next_experiment and a reason. It changes only the action."
-                      if not evidence.scripts and not (evidence.continuation or {}).get("scripts") else "")
+                      if workflow.pending_experiment and not workflow.action_has_saved_source(evidence) else "")
             return (f"Implement the next executable result of the committed method in {action['artifact']}; generate known inputs "
                     "and measure derived values in that code. If a later choice depends on an unknown quantity, "
                     "compute it and save the useful intermediate first; decide the dependent code from that output. "
@@ -399,13 +499,12 @@ class ExecutionActions:
             for i in evidence.experiment_history)
         key = (evidence.workflow.plan_revision, evidence.workflow.current, len(self.observed_executions),
                len(self.assessed_executions), len(self.successful_scripts), len(self.successful_measurements),
-               len(self.validated_files), len(self.readbacks))
+               len(self.validated_files), len(self.readbacks), evidence.retrieval_progress.progress_revision)
         if key != self.progress_key:
             self.progress_key, self.requests_without_progress = key, 0
         # Observing host-owned running work is not model-only stagnation and
         # not successful computation either: freeze, never reset, this count.
-        if not (evidence.pending or evidence.inline_pending or evidence.skill_operations
-                or evidence.steps.pending_input_check()):
+        if not evidence.has_pending_native_work(include_unknown_import=False):
             self.requests_without_progress += 1
         brake = evidence.limits.model_requests_without_progress
         if brake is not None and self.requests_without_progress > brake:
@@ -434,9 +533,9 @@ class ExecutionActions:
                 and not evidence.steps.target_recovery(evidence) and not evidence.steps.pending_input_check()
                 and not (evidence.executions or evidence.pending or evidence.inline_pending or evidence.skill_operations)):
             self.last_action = "Local execution/format repair: " + json.dumps(repair, ensure_ascii=False)
-            self.allowed = {"advance_modelling_stage", "finish_task", "run_modelling_step"} | READ_DEPENDENCIES
+            self.allowed = {"advance_modelling_stage", "finish_task", "run_modelling_step", "patch_modelling_step", "rewrite_modelling_step", "rerun_modelling_step"} | READ_DEPENDENCIES
         latest = evidence.latest_experiment()
-        if (not self.preparation_tool and self.allowed is not None and evidence.scripts and evidence.workflow.current in {"probe", "build"}
+        if (not self.preparation_tool and self.allowed is not None and evidence.scripts and evidence.workflow.current in {"probe", "build", "deliver", "complete"}
                 and evidence.time_budget()["phase"] != "closeout" and not evidence.closing_reason):
             self.allowed.add("read_modelling_source")
         if (not self.preparation_tool and self.allowed is not None and latest is not None and not
@@ -448,13 +547,7 @@ class ExecutionActions:
             # Present only operations relevant to the current experiment. The
             # ordinary save/execute path remains for small exact text repairs and
             # compatibility; unrelated delivery/team tools wait for that phase.
-            current_tools = {"run_modelling_step", "advance_modelling_stage", "finish_task",
-                "write_sandbox_text_file", "execute_command", "wait_sandbox_operation", "cancel_command",
-                "inspect_sandbox", "inspect_atom_structure", "observe_atom_structure", "read_skill", "read_skills",
-                "install_python_packages", "copy_skill_resource"}
-            current_tools |= READ_DEPENDENCIES
-            if evidence.workflow.current == "build":
-                current_tools.add("run_skill_script")
+            current_tools = set(BUILD_PHASE_TOOLS)
             self.allowed = current_tools
             if evidence.workflow.ready_execution(evidence) is None:
                 if "run_skill_script" in current_tools and "run_skill_script" in (workflow.tool_names or ()):
@@ -467,7 +560,7 @@ class ExecutionActions:
                     "or combined using previous_assessment. Recorded means OMIT previous_assessment and proceed using the immutable host record. "
                     "Use saved artifact handoffs and measure one unresolved condition before designing later steps. "
                     "Patch one measured failure at a time.")
-        if (not self.preparation_tool and self.allowed is not None and evidence.workflow.current in {"probe", "build"}
+        if (not self.preparation_tool and self.allowed is not None and evidence.workflow.current in {"probe", "build", "deliver"}
                 and evidence.artifact_handoffs
                 and not self.environment_action(evidence)
                 and not evidence.workflow.review_request and not evidence.workflow.blocked and not evidence.closing_reason
@@ -526,7 +619,7 @@ class ExecutionActions:
                     if evidence.steps.argument_issue:
                         from .execution_steps import STEP_TOOL_MODES
                         tool.function_declarations = [d for d in tool.function_declarations
-                            if d.name not in STEP_TOOL_MODES or d.name == evidence.steps.argument_issue["retry_tool"]]
+                            if d.name not in STEP_TOOL_MODES or d.name == evidence.steps.argument_issue.get("retry_tool", "run_modelling_step")]
                     declarations.extend(tool.function_declarations)
             if declarations:
                 # LiteLLM maps ANY to tool_choice=required. Narrow declarations too,
@@ -538,11 +631,12 @@ class ExecutionActions:
                         recovered_output_token_ceiling=self.output_token_ceiling)
 
     def snapshot(self):
-        return {"next_action": self.last_action, "requests_without_progress": self.requests_without_progress,
+        return {"next_action": self.last_action, "allowed_tools": sorted(self.allowed) if self.allowed is not None else None,
+                "requests_without_progress": self.requests_without_progress,
                 "sandbox_preparation_tool": self.preparation_tool,
                 "action_recoveries": self.recoveries,
                 "action_recovery_policy": "Correct the current rejected action; the cumulative count is telemetry, not a Run limit.",
-                "sandbox_states": self.sandbox_states,
+                "sandbox_states": self.sandbox_states, "sandbox_contexts": self.sandbox_contexts,
                 "inline_attempts": self.inline_attempts, "inline_measurements": self.inline_measurements[-2:],
                 "recovered_output_token_ceiling": self.output_token_ceiling}
 
@@ -596,7 +690,9 @@ class ExecutionActions:
             if (self.allowed is not None and semantic not in self.allowed
                     or advertised is not None and call.name not in advertised):
                 result = evidence.workflow.error("disallowed_tool", "This tool is unavailable in the current host state.")
-                result["error"]["allowed_tools"] = sorted(advertised if advertised is not None else self.allowed)
+                result["error"]["allowed_tools"] = sorted(
+                    {name for name in advertised if self.allowed is None or evidence.semantic_tool(name) in self.allowed}
+                    if advertised is not None else self.allowed or ())
             elif mixed and semantic not in READ_DEPENDENCIES:
                 result = evidence.workflow.error("non_readonly_tool_batch",
                     "This call was not dispatched: state-changing or unknown effects require a single-call response. "

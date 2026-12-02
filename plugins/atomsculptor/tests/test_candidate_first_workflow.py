@@ -98,8 +98,10 @@ async def test_native_validation_offers_current_checkpoint_only_when_existing_ga
     req = request({'advance_modelling_stage', 'finish_task'})
     prepare(e, req)
     stage = req.config.tools[0].function_declarations[0].parameters_json_schema['properties']['stage']
-    assert 'deliver' not in stage['enum'] and 'probe' not in stage['enum'] and 'refine' not in stage['enum']
-    assert 'refine' not in stage['description']
+    assert {'observe', 'refine', 'build'} <= set(stage['enum'])
+    assert 'COMPLETE' in stage['description']
+    # Stage names remain declared; host checkpoint evidence still governs transitions.
+    assert not e.workflow.advance(e, 'deliver', target='doc')['ok']
     calls = []
     async def invoke(capability, args):
         calls.append(args)
@@ -134,7 +136,9 @@ async def test_ready_candidate_selection_survives_other_validated_artifacts():
     assert 'validate_modelling_artifact' in advice and '"cnt.extxyz"' in advice
     assert '"alternative.extxyz"' not in advice
     await validate(e)
-    assert e.workflow.checkpoint_arguments(e) is None  # Two validations need an explicit candidate.
+    assert e.workflow.checkpoint_arguments(e)["structure_path"] == "cnt.extxyz"
+    rejected = e.workflow.advance(e, "build", "box", "build.py", structure_path="alternative.extxyz")
+    assert rejected["error"]["artifact_paths"] == ["cnt.extxyz"]
     before = deepcopy(e.workflow.snapshot())
     advice, _ = e.actions.next_action(e)
     assert 'Call advance_modelling_stage' in advice and '"structure_path": "cnt.extxyz"' in advice

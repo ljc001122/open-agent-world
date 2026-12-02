@@ -17,7 +17,7 @@ from test_execution_actions import prepare, request
 from test_execution_steps import setup, prior
 from test_subtask_lifecycle import ACTION, MEASURED
 from test_typed_execution import native_sdk_fixture
-from test_workflow import PLAN, REQUEST, tool
+from test_workflow import PLAN, REQUEST, tool as tool
 
 
 @pytest.mark.parametrize("path", ["probe.py (saved) + new hole_step.py", "reuse input -> next.py",
@@ -110,7 +110,7 @@ async def test_planner_review_target_cannot_be_renamed_through_local_recovery():
 
 
 @pytest.mark.asyncio
-async def test_target_recovery_preserves_native_cas_patch_and_prior_measurement():
+async def test_target_recovery_preserves_exact_patch_and_prior_measurement():
     e, files, calls, invoke = await native_sdk_fixture()
     common = dict(sandbox="box", script_path="original.py", question=ACTION["question"],
                   expected_output=ACTION["expected_output"], stop_condition=ACTION["stop_condition"])
@@ -153,20 +153,23 @@ async def test_stale_or_uncertain_target_recovery_dispatches_nothing(change):
 
 
 @pytest.mark.asyncio
-async def test_recovery_request_exposes_only_small_corrective_tool_on_actual_wire():
+async def test_recovery_wire_retains_original_action_and_static_correction_contract():
     e, _, _, _, _, recovery = await rejected_action()
     req = request({"resume_modelling_step", "run_modelling_step", "patch_modelling_step", "rewrite_modelling_step",
                    "rerun_modelling_step", "finish_task", "advance_modelling_stage"})
     prepare(e, req)
     _, tools, _, _, choice = await _get_completion_inputs(req, req.model)
     assert choice == "required"
-    assert {t["function"]["name"] for t in tools} == {"resume_modelling_step", "finish_task"}
+    assert {"resume_modelling_step", "advance_modelling_stage", "finish_task"} <= {t["function"]["name"] for t in tools}
+    assert "run_modelling_step" not in {t["function"]["name"] for t in tools}
+    assert {"resume_modelling_step", "advance_modelling_stage"} <= e.actions.allowed
+    assert "run_modelling_step" not in e.actions.allowed
     schema = next(t["function"]["parameters"] for t in tools if t["function"]["name"] == "resume_modelling_step")
     Draft202012Validator.check_schema(schema)
     assert set(schema["properties"]) == {"subtask_id", "script_path", "reason", "corrections"}
     assert Draft202012Validator(schema).is_valid({"subtask_id": recovery["subtask_id"], "script_path": "next.py"})
     assert Draft202012Validator(schema).is_valid({**correction(recovery), 'corrections': {'input_manifest_path': None}})
-    assert schema["properties"]["subtask_id"]["enum"] == [recovery["subtask_id"]]
+    assert "enum" not in schema["properties"]["subtask_id"]  # live ID is in the evidence frame, not the cached schema
 
 
 @pytest.mark.asyncio
@@ -242,7 +245,7 @@ async def test_real_adk_repairs_bad_contract_and_target_then_runs_without_resend
                         measurement="count=4", outcome="continue", next_step="Measure the next input", next_experiment=action)
                     if builder_turns == 3:
                         advertised = {d.name for t in request.config.tools for d in t.function_declarations}
-                        assert "run_modelling_step" not in advertised
+                        assert "advance_modelling_stage" in advertised and "run_modelling_step" not in advertised
                 elif builder_turns == 4:
                     name, args = "run_modelling_step", dict(sandbox="box", script_path="wrong.py", source=source,
                         question=ACTION["question"], expected_output=ACTION["expected_output"], stop_condition=ACTION["stop_condition"])
@@ -260,7 +263,6 @@ async def test_real_adk_repairs_bad_contract_and_target_then_runs_without_resend
         native_calls.append((capability, deepcopy(args)))
         if capability.endswith("write_sandbox_text_file"):
             scripts[args["path"]] = args["content"]
-            import hashlib
             return {"written": len(args["content"].encode())}
         return {"exit_code": 0, "command_id": f"native-{len(native_calls)}", "stdout": MEASURED}
     from backend.agents.models import ScopedToolDefinition
@@ -283,3 +285,35 @@ async def test_real_adk_repairs_bad_contract_and_target_then_runs_without_resend
     assert {path: text for path, text in scripts.items() if not path.startswith("_oaw_modelling_")} == {"probe.py": source, "next.py": source}
     assert len([path for path in scripts if path.startswith("_oaw_modelling_")]) == 1
     assert len(native_calls) == 5 and builder_turns == 6
+
+
+@pytest.mark.asyncio
+async def test_retained_correction_is_advertised_even_during_measurement_repair(monkeypatch):
+    e, files, calls, invoke, args, recovery = await rejected_action()
+    monkeypatch.setattr(e.workflow, "protocol_issues", lambda evidence: {"field": "controls"})
+    message, allowed = e.actions.next_action(e)
+    assert "resume_modelling_step" in allowed and "Retained" in message
+    req = request()
+    req.config.tools[0].function_declarations.append(types.FunctionDeclaration(name="resume_modelling_step"))
+    prepare(e, req)
+    assert "resume_modelling_step" in {d.name for t in req.config.tools for d in t.function_declarations or []}
+    assert not calls and not files
+
+
+@pytest.mark.asyncio
+async def test_restatement_repair_resumes_retained_source_without_reassessing():
+    from test_typed_execution import COMMON
+    e, files, calls, invoke = await native_sdk_fixture()
+    assert (await invoke('run_modelling_step', dict(COMMON, source='print(1)')))['ok']
+    assert e.workflow.assess_previous(e, prior(e, next_experiment=deepcopy(ACTION)))['ok']
+    changed = deepcopy(ACTION); changed['method'] = 'Reworded method with same intended input'
+    args = dict(sandbox='box', script_path='next.py', source="print('retained')",
+                previous_assessment=prior(e, next_experiment=changed))
+    result = await invoke('run_modelling_step', args)
+    assert result['error']['code'] == 'assessment_restatement' and result['error']['kind'] == 'workflow_state'
+    assert len(calls) == 2 and not e.workflow.review_request
+    recovery = e.steps.target_recovery(e)
+    assert recovery
+    result = await invoke('resume_modelling_step', {'subtask_id': recovery['subtask_id'], 'script_path': 'next.py'})
+    assert result['ok'] and files['next.py'] == "print('retained')" and len(calls) == 4
+    assert len(e.experiment_history) == 1 and e.experiment_history[0]['next_experiment'] == ACTION

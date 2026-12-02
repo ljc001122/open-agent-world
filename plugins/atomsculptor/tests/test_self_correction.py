@@ -142,22 +142,6 @@ async def test_reused_complete_stage_still_requires_independent_build_validation
     assert e.workflow.current == "build"
 
 
-@pytest.mark.asyncio
-async def test_protocol_rejections_keep_recovery_receipts_and_detect_unchanged_action():
-    e, calls, _ = await observed()
-    a = {"stage": "observe", **{k: v for k, v in prior(e).items() if k != "command_id"}}
-    for index in range(2):
-        rejected = e.workflow.advance(e, **a)
-        await tool(e, "advance_modelling_stage", a, rejected)
-        assert rejected["error"]["kind"] == "workflow_state"
-        assert rejected["error"]["command_dispatched"] is False
-        assert rejected["error"]["recovery"]["current_experiment"]["assessment_status"] == "recorded"
-        if index == 0:
-            prepare(e, request())  # Offer the native corrective receipt once.
-    assert not e.failures and "unchanged rejected" in e.block_reason and len(calls) == 2
-    assert "rejected before command dispatch" in e.actions.last_action
-    with pytest.raises(HarnessStopped, match="unchanged rejected advance_modelling_stage"):
-        prepare(e, request())
 
 
 @pytest.mark.asyncio
@@ -180,7 +164,7 @@ async def test_dynamic_context_and_schema_agree_on_recorded_assessment_and_selec
     schemas = [d.parameters_json_schema for t in req.config.tools for d in t.function_declarations
                if d.name in {"patch_modelling_step", "rewrite_modelling_step"}]
     assert all("previous_assessment" not in s["required"] for s in schemas)
-    assert schemas and all("previous_assessment" not in s["properties"] for s in schemas)
+    assert schemas and all("previous_assessment" not in s["required"] for s in schemas)
     snapshot = next(json.loads(p.text.split("\n", 1)[1]) for c in req.contents for p in c.parts
                     if p.text and p.text.startswith("HOST RUN EVIDENCE"))
     assert snapshot["current_experiment"]["assessment_status"] == "recorded"

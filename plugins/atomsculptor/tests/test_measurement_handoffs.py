@@ -1,5 +1,4 @@
 """Generic measured-progress and file-handoff boundaries; no model calls."""
-import hashlib
 import json
 import subprocess
 import sys
@@ -16,6 +15,7 @@ from test_execution_steps import prior, setup
 from backend.agents.models import ScopedToolDefinition
 from oaw_atomsculptor.execution_steps import typed_step_functions
 from types import SimpleNamespace
+import hashlib
 
 
 METRIC = {"name": "residual", "value": 10, "direction": "minimize", "unit": "items"}
@@ -302,12 +302,14 @@ def test_retired_planner_diagnostic_quota_is_discarded_on_loading(quota):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("guard_state", ["verified", "changed", "unknown", "timeout", "not_started"])
-async def test_typed_consumer_sequences_native_guard_and_manifest_before_modelling(guard_state):
+@pytest.mark.parametrize("inherit", [False, True])
+async def test_typed_consumer_sequences_native_guard_and_manifest_before_modelling(guard_state, inherit):
     payload = b"C fixture bytes"
     output = artifact()
     e, _, first = await setup(stdout=record(artifacts=[output]))
     await first()
-    assert assess(e)["ok"]
+    if not inherit:
+        assert assess(e)["ok"]
     definitions=[ScopedToolDefinition("operation:"+name, name, "native fixture") for name in
                  ["write_sandbox_text_file","execute_command"]]
     e.configure_tools(definitions)
@@ -326,21 +328,24 @@ async def test_typed_consumer_sequences_native_guard_and_manifest_before_modelli
             return {"exit_code":0,"command_id":"guard-op","stdout":json.dumps({"oaw_inputs_verified":json.loads(args["argv"][2])})}
         return {"exit_code":0,"command_id":"consumer-op","stdout":"next measured fact"}
     function=typed_step_functions(e,definitions,native,asyncio.Event())[0]
+    assessment = prior(e, next_experiment=dict(artifact='consumer.py', question='One input-dependent calculation', method='Read',
+        expected_output='One measured result', stop_condition='One case', input_paths=[output['path']])) if inherit else None
     result=await function(sandbox="box",script_path="consumer.py",source="print('next')",
         question="One input-dependent calculation",expected_output="One measured result",stop_condition="One case",
-        input_artifacts=[{"path":output["path"]}],input_manifest_path="input-context.json",
+        **(dict(previous_assessment=assessment) if inherit else dict(input_artifacts=[{"path":output["path"]}],input_manifest_path="input-context.json")),
         tool_context=SimpleNamespace(function_call_id="consume-step"))
     guarded_args=next(args for name,args in native_calls if name=="execute_command")
     contract=json.loads(guarded_args["argv"][2])[0]
     assert contract["frame"] == FRAME and contract["components"] == output["components"]
     modelling=[args for name,args in native_calls if name=="execute_command" and args["argv"][1]=="consumer.py"]
     if guard_state=="verified":
-        assert json.loads(files["input-context.json"])[0] == contract
+        manifest = result['step']['input_manifest_path']
+        assert json.loads(files[manifest])[0] == contract
         assert result["ok"] and modelling and e.execution_sequence==2
         assert result["step"]["input_check"]["command_id"]=="guard-op"
         identity=e.current_experiment()["execution_inputs"]["input_artifacts"][0]
         assert identity["frame"]==FRAME and identity["path"]==output["path"] and "sha256" not in identity
-        assert modelling[0]["argv"][-2:]==["--oaw-input-manifest","input-context.json"]
+        assert modelling[0]["argv"][-2:]==["--oaw-input-manifest",manifest]
         assert e.current_experiment()["execution_inputs"]["argv"]==[]
     else:
         assert not modelling and "consumer.py" not in files and "input-context.json" not in files and e.execution_sequence==1
@@ -423,8 +428,9 @@ async def test_consumer_collects_same_native_input_check_before_saving(first_wai
             advertised = {d.name: d for t in req.config.tools for d in t.function_declarations}
             assert set(advertised) == {"resume_modelling_step", "inspect_sandbox", "finish_task"}
             schema = advertised["resume_modelling_step"].parameters_json_schema
-            assert schema["properties"]["script_path"]["enum"] == ["consumer.py"]
-            assert "corrections" not in schema["properties"]
+            assert "enum" not in schema["properties"]["script_path"]
+            assert e.steps.pending_input_check()["script_path"]=="consumer.py"
+            assert "corrections" in schema["properties"]  # dispatch validates the retained input-check identity below
             assert (await start(**values))["error"]["code"] == "step_in_progress"
             resume_args = dict(subtask_id=recovery["subtask_id"], script_path="consumer.py", reason="Collect receipt",
                                tool_context=SimpleNamespace(function_call_id="resume"))

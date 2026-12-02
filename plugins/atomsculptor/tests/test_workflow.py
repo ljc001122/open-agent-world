@@ -1,6 +1,5 @@
 """Receipt-based staging and mandatory planning; no user files or model APIs."""
 import asyncio
-import hashlib
 import json
 from types import SimpleNamespace
 from pathlib import Path
@@ -8,9 +7,10 @@ from pathlib import Path
 import pytest
 
 from oaw_atomsculptor.harness import RunEvidence, HarnessStopped
-from oaw_atomsculptor.runtime import _ModelTrace, _delegation_guard
+from oaw_atomsculptor.runtime import _ModelTrace
 from oaw_atomsculptor.workflow import ModellingWorkflow, plan, validate_plan, PLAN_LIMITS
 from test_team_closeout import TYPED_REQUEST
+import hashlib
 
 
 REQUEST = "自编 Python 构建碳纳米管 T 形接头，保存 extxyz，写回并回读。"
@@ -126,28 +126,28 @@ def test_free_form_planning_is_language_independent_and_typed_direct_mode_stay_d
     assert not ModellingWorkflow(REQUEST, direct=True).required
 
 
-def test_dispatch_gate_cannot_bypass_planner_or_exceed_real_task_limit():
+def test_builder_can_start_without_planner_and_dependent_delegations_are_serial():
     from google.genai import types
     e = evidence()
     builder = types.Part(function_call=types.FunctionCall(name="structure_builder", args={"request": REQUEST}))
-    assert e.workflow.accept_delegations(e, "atom_sculptor", [builder])["error"]["code"] == "planner_required"
+    assert e.workflow.accept_delegations(e, "atom_sculptor", [builder]) is None
     assert not e.workflow.active
     planner = types.Part(function_call=types.FunctionCall(name="planner", args={"request": REQUEST}))
-    for _ in range(2):
-        assert e.workflow.accept_delegations(e, "atom_sculptor", [planner]) is None
-    with pytest.raises(HarnessStopped, match="before dispatch"):
-        e.workflow.accept_delegations(e, "atom_sculptor", [planner])
+    rejected = e.workflow.accept_delegations(e, "atom_sculptor", [planner, builder])
+    assert rejected["error"]["code"] == "dependent_delegations"
+    assert e.workflow.planner_dispatches == 0
 
 
-def test_builder_declaration_is_hidden_until_plan():
+def test_builder_and_planner_are_both_available_before_the_first_plan():
     from google.genai import types
     e = evidence()
     request = SimpleNamespace(config=types.GenerateContentConfig(tools=[types.Tool(function_declarations=[
         types.FunctionDeclaration(name="planner"), types.FunctionDeclaration(name="structure_builder"),
         types.FunctionDeclaration(name="materials_project")])]), tools_dict={"structure_builder": object()})
     e.workflow.prepare_request("atom_sculptor", request)
-    assert [d.name for d in request.config.tools[0].function_declarations] == ["planner", "materials_project"]
-    assert request.tools_dict == {}
+    assert {d.name for d in request.config.tools[0].function_declarations} == {
+        "planner", "structure_builder", "materials_project"}
+    assert "structure_builder" in request.tools_dict
 
 
 @pytest.mark.asyncio
@@ -165,27 +165,23 @@ async def test_planner_object_result_reaches_actual_litellm_schema():
 
 
 @pytest.mark.asyncio
-async def test_builder_cannot_bypass_planner_and_only_actual_finish_commits_plan():
+async def test_builder_cannot_write_without_plan_and_only_actual_finish_commits_planner_plan():
     e = evidence()
-    guard = _delegation_guard(e.trace, e)
-    builder = SimpleNamespace(name="structure_builder")
-    assert (await guard(builder, {}, None))["error"]["code"] == "planner_required"
+    assert e.workflow.before_delegation("structure_builder") is None
+    rejected = await tool(e, "write_sandbox_text_file", {"sandbox": "box", "path": "probe.py", "content": "print(1)"}, {})
+    assert rejected["error"]["code"] == "initial_plan_required"
+    assert not e.scripts
     await tool(e, "finish_task", {"result": json.dumps(PLAN)}, None, role="planner")
     assert e.workflow.plan is None  # A deferred task or incomplete invocation is not a plan.
     await activate(e)
-    assert await guard(builder, {}, None) is None
+    assert e.workflow.before_delegation("structure_builder") is None
     assert e.workflow.plan == PLAN["stages"]
     assert e.workflow.current == "probe"
 
 
 @pytest.mark.asyncio
-async def test_repeated_bypass_and_invalid_plans_cannot_advance():
+async def test_invalid_plans_cannot_advance():
     e = evidence()
-    guard = _delegation_guard(e.trace, e)
-    for _ in range(2):
-        assert await guard(SimpleNamespace(name="structure_builder"), {}, None)
-    with pytest.raises(HarnessStopped, match="bypassed"):
-        await guard(SimpleNamespace(name="structure_builder"), {}, None)
     invalid = {**PLAN, "stages": list(reversed(PLAN["stages"]))}
     assert plan(invalid) is None
     assert plan({k: v for k, v in PLAN.items() if k != "delivery"}) is None
@@ -334,3 +330,51 @@ def test_same_unresolved_plan_error_still_stops_without_running_science():
     for _ in range(3): e.workflow.before_tool('planner','finish_task',{'result':invalid})
     with pytest.raises(HarnessStopped, match='same unresolved plan issue'):
         e.before_model('planner',SimpleNamespace(),None,1024)
+
+
+@pytest.mark.parametrize("proposal", ["No ATOMSCULPTOR REQUEST block was supplied.",
+    'ATOMSCULPTOR REQUEST\n{"operation":"workflow","structure_card":"untitled_structure","parameters":{}}\nEND ATOMSCULPTOR REQUEST'])
+def test_invalid_optional_routing_proposals_keep_the_original_general_builder_request(proposal):
+    from google.genai import types
+
+    e = evidence()
+    part = types.Part(function_call=types.FunctionCall(name="structure_builder", args={"request": proposal}))
+    assert e.workflow.accept_delegations(e, "atom_sculptor", [part]) is None
+    assert part.function_call.args["request"].startswith(REQUEST + "\n\nHOST EXECUTION HANDOFF")
+    assert part.function_call.args["request"].startswith(REQUEST)  # coordinator prose remains advisory
+    assert e.workflow.required and e.workflow.routed_operation is None
+    assert e.workflow.current == "unplanned"
+
+
+@pytest.mark.asyncio
+async def test_build_checks_file_pbc_even_when_independent_cli_call_omits_expected_mask():
+    from copy import deepcopy
+    e = evidence()
+    planned = deepcopy(PLAN)
+    planned["stages"] = planned["stages"][1:]
+    planned["stages"][0]["expected_pbc"] = "TTT"
+    assert await tool(e, "finish_task", {"result": planned}, "Task completed.", role="planner") == "Task completed."
+    e.workflow.active = True
+    await execute(e, "build.py")
+    await tool(e, "run_skill_script", {"sandbox": "box", "skill": "inspect-skill",
+        "script": "scripts/structure_inspect.py", "argv": ["validate_structure", "--folder", ".", "--file-name", "cnt.extxyz"]},
+        {"exit_code": 0, "stdout": json.dumps({"passed": True, "file": "cnt.extxyz", "pbc": [False, True, True]})})
+    denied = e.workflow.advance(e, "build", "box", "build.py", "cnt.extxyz")
+    assert denied["error"]["code"] == "candidate_pbc"
+    assert denied["error"]["actual"] == [False, True, True] and e.workflow.current == "build"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('outcome', ['ready', 'needs_plan_review', 'blocked'])
+async def test_stage_decision_ignores_unused_experiment_without_scheduling(outcome):
+    e = evidence(); await activate(e)
+    await tool(e, 'write_sandbox_text_file', {'sandbox': 'box', 'path': 'probe.py', 'content': 'print(1)'}, {'written': 8})
+    await tool(e, 'execute_command', {'sandbox': 'box', 'argv': ['python3', 'probe.py']},
+               {'exit_code': 0, 'command_id': 'probe-command', 'stdout': 'count=12'})
+    result = e.workflow.advance(e, stage='observe', outcome=outcome,
+        next_experiment={'artifact': 'x.py', 'question': 'x', 'method': 'x', 'expected_output': 'x', 'stop_condition': 'x'})
+    assert result['ok'] and result['ignored_fields'] == ['next_experiment']
+    assert e.experiment_history[-1]['outcome'] == outcome
+    assert 'next_experiment' not in e.experiment_history[-1]
+    assert not e.workflow.pending_experiment or e.workflow.pending_experiment['artifact'] != 'x.py'
+    assert not e.imports and not e.confirmed

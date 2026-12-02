@@ -24,7 +24,6 @@ from oaw_atomsculptor.runtime import (
     STRUCTURED_REQUEST_INSTRUCTION,
     _ModelTrace,
     _capture_delegation_result,
-    _delegation_guard,
     _model_callbacks,
     _model_stream_disconnected,
     _build_team,
@@ -62,6 +61,11 @@ class StructureContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Invalid AtomSculptor"):
             parse_operation_request(prefix + json.dumps(payload) + suffix)
         self.assertIsNone(parse_operation_request("Make a small molecule"))
+        self.assertIsNone(parse_operation_request("No ATOMSCULPTOR REQUEST block was supplied."))
+        with self.assertRaisesRegex(ValueError, "exactly one complete"):
+            parse_operation_request(prefix + json.dumps(payload))
+        with self.assertRaisesRegex(ValueError, "exactly one complete"):
+            parse_operation_request((prefix + json.dumps(payload) + suffix + "\n") * 2)
 
     def test_supercell_is_a_deterministic_document_action(self) -> None:
         document = StructureDocument(
@@ -171,6 +175,7 @@ class StructureContractTests(unittest.TestCase):
                 calls.append(("execute", agent_id, sandbox_id))
 
         class Services:
+            run_manager = None  # Legacy root caller; no active Run/session.
             capabilities = Capabilities()
 
             @asynccontextmanager
@@ -371,7 +376,7 @@ class StructureContractTests(unittest.TestCase):
                 self.assertTrue(workflow_required)
                 builder_tools = {tool.name for tool in role_tools["structure_builder"]}
                 self.assertTrue({"run_modelling_step", "read_modelling_source", "run_delivery_step",
-                                 "validate_modelling_artifact"} <= builder_tools)
+                                 "validate_modelling_artifact", "reopen_modelling_build"} <= builder_tools)
                 return callbacks
 
             from google.adk.agents import run_config as sdk_run_config
@@ -847,7 +852,7 @@ class RuntimeContractTests(unittest.TestCase):
 
     def test_instructions_bound_specialist_retries_and_treat_invocations_as_independent(self) -> None:
         self.assertIn("independent task", ROOT_INSTRUCTION)
-        self.assertIn("requires new executed evidence for each review", ROOT_INSTRUCTION)
+        self.assertIn("New execution is required to request another review", ROOT_INSTRUCTION)
         self.assertIn("needs_plan_review", ROOT_INSTRUCTION)
         self.assertIn("Never replace a specialist by deriving", ROOT_INSTRUCTION)
         self.assertIn("independent task", PLANNER_INSTRUCTION)
@@ -903,21 +908,20 @@ class RuntimeContractTests(unittest.TestCase):
 
         self.assertTrue(asyncio.run(exercise()))
 
-    def test_planner_delegation_limit_is_enforced_at_tool_boundary(self) -> None:
-        async def exercise():
-            trace = _ModelTrace(asyncio.Queue())
-            guard = _delegation_guard(trace)
-            planner = SimpleNamespace(name="planner")
-            allowed = [await guard(planner, {}, None) for _ in range(2)]
-            denied = await guard(planner, {}, None)
-            with self.assertRaisesRegex(AgentRuntimeError, "limit exceeded"):
-                await guard(planner, {}, None)
-            return allowed, denied, trace.queue.get_nowait()
+    def test_planner_dispatch_requires_a_distinct_workflow_purpose(self) -> None:
+        from oaw_atomsculptor.harness import RunEvidence
 
-        allowed, denied, notice = asyncio.run(exercise())
-        self.assertEqual(allowed, [None, None])
-        self.assertIn("budget exhausted", denied["error"])
-        self.assertEqual(notice[0], "progress")
+        from google.genai import types
+
+        evidence = RunEvidence(_ModelTrace(asyncio.Queue()), "Construct a custom structure")
+        planner = types.Part(function_call=types.FunctionCall(name="planner", args={"request": "Plan once"}))
+        workflow = evidence.workflow
+        assert workflow.accept_delegations(evidence, "atom_sculptor", [planner]) is None
+        assert workflow.accept_delegations(evidence, "atom_sculptor", [planner])["error"]["code"] == "planner_unneeded"
+        workflow.review_request = {"execution_sequence": 7}
+        assert workflow.accept_delegations(evidence, "atom_sculptor", [planner]) is None
+        assert workflow.accept_delegations(evidence, "atom_sculptor", [planner])["error"]["code"] == "planner_unneeded"
+        assert workflow.planner_dispatches == 2
 
     def test_specialists_have_distinct_graph_scoped_tool_sets(self) -> None:
         definitions = tuple(SimpleNamespace(name=name) for name in (
@@ -1166,7 +1170,7 @@ class RuntimeContractTests(unittest.TestCase):
         from oaw_atomsculptor.skill_package import atomsculptor_skills
 
         package = atomsculptor_skills()
-        self.assertEqual(package.version, "0.1.16")
+        self.assertEqual(package.version, "0.1.26")
         self.assertEqual(len(package.skills), 18)
         self.assertTrue(all("-" not in skill.id and "-" not in skill.name for skill in package.skills))
         from backend.packs.spec import read_source_pack
@@ -1175,6 +1179,9 @@ class RuntimeContractTests(unittest.TestCase):
         self.assertTrue(all(reference.environment in spec.environments
                             for skill in package.skills for reference in skill.runtime_requirements))
         inspect = next(skill for skill in package.skills if skill.id == "structure_inspect")
+        from oaw_atomsculptor.structure import readback_document_contract
+        import json
+        self.assertEqual(json.loads(inspect.files["references/document-contract.json"]), readback_document_contract())
         self.assertIn("def to_atomsculptor_document", inspect.files["scripts/structure_inspect.py"])
         self.assertIn("def from_atomsculptor_document", inspect.files["scripts/structure_inspect.py"])
         materials = next(skill for skill in package.skills if skill.id == "materials_project_search")
@@ -1329,6 +1336,7 @@ class RuntimeContractTests(unittest.TestCase):
                 return {"state": "ready", "data": base64.b64encode(files[options["path"]]).decode()}
 
         class Services:
+            run_manager = None  # Legacy root caller; no active Run/session.
             capabilities = Capabilities()
             plugins = SimpleNamespace(capability_definition=lambda kind: SimpleNamespace(
                 target_capabilities=frozenset({"atomsculptor.structure.read"})))

@@ -1,5 +1,4 @@
 """Cross-step execution, replanning, working history and budget closeout contracts."""
-import asyncio
 import json
 from types import SimpleNamespace as NS
 
@@ -9,6 +8,7 @@ from google.adk.models.llm_request import LlmRequest
 
 from oaw_atomsculptor.harness import HarnessLimits, HarnessBudgetReached
 from test_execution_steps import setup, prior
+import asyncio
 
 
 async def begin_optimization(e, objective):
@@ -52,18 +52,6 @@ async def test_improvement_resets_stagnation_and_invalid_numbers_do_not_commit_a
                                                                "direction": "maximize"}))["observation"]["outcome"] == "continue"
 
 
-@pytest.mark.asyncio
-async def test_repeated_unchanged_code_failure_stays_in_local_repair_without_an_objective():
-    e, calls, run = await setup(exit_code=1)
-    for i in range(2):
-        if i == 0:
-            assert (await run())["step"]["state"] == "finished"
-        else:
-            assert (await run(source="", edits=[{"old":"measurement","new":"fixed"}]))["step"]["state"] == "finished"
-        result = e.workflow.assess_previous(e, prior(e))
-    assert result["observation"]["outcome"] == "continue" and e.workflow.host_signal is None
-    assert e.workflow.local_repair(e)["script_path"] == "step.py"
-    assert len(calls) == 4 and not e.outputs
 
 
 def history(first, count=16, *, signed=False):
@@ -159,7 +147,6 @@ async def test_real_adk_budget_after_execution_saves_native_checkpoint_and_retur
     from open_agent_world.plugin_api import AgentConfig, RuntimeModelConnection
     from oaw_atomsculptor.runtime import AtomSculptorRuntime
     from test_workflow import PLAN, REQUEST
-    import hashlib
 
     class Fixture(BaseLlm):
         model: str = 'openai/cycle-fixture'

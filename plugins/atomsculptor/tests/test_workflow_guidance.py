@@ -56,7 +56,7 @@ async def test_ready_advice_previews_the_same_checkpoint_without_committing_it()
 
 
 @pytest.mark.asyncio
-async def test_ready_result_does_not_advertise_or_accept_a_continue_only_return():
+async def test_stable_finish_schema_retains_statuses_but_host_rejects_continue_return_when_ready():
     e = await ready_build()
     denied = e.workflow.prepare_subtask_finish({"status": "subtask_complete", "next_experiment": {}}, e)
     assert denied["error"]["actual_outcome"] == "ready"
@@ -65,7 +65,8 @@ async def test_ready_result_does_not_advertise_or_accept_a_continue_only_return(
     request = SimpleNamespace(config=types.GenerateContentConfig(tools=[types.Tool(function_declarations=[declaration])]))
     e.workflow.prepare_request("structure_builder", request, e)
     schema = request.config.tools[0].function_declarations[0].parameters_json_schema["properties"]["result"]
-    assert "subtask_complete" not in schema["properties"]["status"]["enum"]
+    assert "subtask_complete" in schema["properties"]["status"]["enum"]
+    assert "HOST" in schema["properties"]["reason"]["description"]
     assert not e.workflow.subtask_history and not e.workflow.checkpoints
 
 
@@ -156,7 +157,7 @@ def stage_schema(e):
     declaration = types.FunctionDeclaration(name='advance_modelling_stage')
     request = SimpleNamespace(config=types.GenerateContentConfig(tools=[types.Tool(function_declarations=[declaration])]))
     e.workflow.prepare_request('structure_builder', request, e)
-    return declaration.parameters_json_schema
+    return request.config.tools[0].function_declarations[0].parameters_json_schema
 
 
 @pytest.mark.asyncio
@@ -178,8 +179,11 @@ async def test_advertised_observe_schema_accepts_path_and_unique_binding_fills_o
     assert e.workflow.current == 'build' and not e.workflow.checkpoints
     await validate(e)
     schema = stage_schema(e)
-    assert schema['properties']['stage']['enum'] == ['build', 'blocked']
-    assert not {'measurement', 'hypothesis', 'outcome', 'next_step'} & set(schema['properties'])
+    assert {'observe','refine','build','deliver'} <= set(schema['properties']['stage']['enum'])
+    assert e.working_decision()['current_subtask']['required_previous_assessment'] is False
+    assert {'measurement', 'hypothesis', 'next_step'} <= set(schema['properties'])  # stable fields retain their meaning
+    assert schema['properties']['outcome']['enum'] == ['continue', 'ready', 'needs_plan_review', 'blocked']
+    assert schema['properties']['assumption_invalid']['type'] == 'boolean'
     args = dict(stage='build', sandbox='box', script_path='build.py', structure_path='cnt.extxyz')
     validate_schema(args, schema)
     assert e.workflow.advance(e, **args)['ok']
@@ -214,3 +218,48 @@ async def test_candidate_advice_prefers_assessment_without_accepting_a_failed_or
     else:
         assert not advice.startswith('The execution returned a saved candidate')
     assert e.workflow.current == 'build' and not e.workflow.checkpoints
+
+
+@pytest.mark.asyncio
+async def test_wrong_ready_candidate_does_not_lock_assessment_or_request_invalid_path_again():
+    e = await start_direct("document")
+    await execute(e, "build.py", record(**candidate(e)))
+    result = e.workflow.advance(e, "observe", outcome="ready", structure_path="different.extxyz")
+    assert result["error"]["artifact_paths"] == ["cnt.extxyz"]
+    assert not e.experiment_observations and not e.workflow.checkpoints
+    valid = e.workflow.advance(e, "observe", outcome="ready", structure_path="cnt.extxyz")
+    assert valid["checkpoint_result"]["error"]["code"] == "validation_required"
+    # A previously recorded selection from the old workflow also gets actionable advice.
+    e.experiment_observations[e.latest_experiment().execution_sequence]["structure_path"] = "different.extxyz"
+    advice, _ = e.actions.next_action(e)
+    assert "cnt.extxyz" in advice and "different.extxyz" not in advice
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("validator_read_original", [True, False])
+async def test_prior_saved_winner_and_later_comparison_use_distinct_native_receipts(validator_read_original):
+    from test_workflow import tool
+    e = await start_direct("document")
+    checkpoint_candidate = candidate(e)
+    await tool(e, "write_sandbox_text_file", {"sandbox": "box", "path": "first.py", "content": "print(1)"}, {"written": 8})
+    await tool(e, "execute_command", {"sandbox": "box", "argv": ["python3", "first.py"]}, {
+        "exit_code": 0, "command_id": "first-command", "stdout": record(**checkpoint_candidate),
+        "saved_outputs": [{"path": "cnt.extxyz", "version_id": "original-version", "content_digest": "original-bytes"}]})
+    assert e.workflow.advance(e, "observe", outcome="continue")["ok"]
+    await execute(e, "compare.py", record(kind="diagnostic", values={"tested": 12}))
+    observation = e.workflow.advance(e, "observe", outcome="ready", structure_path="cnt.extxyz")
+    assert observation["checkpoint_result"]["error"]["code"] == "validation_required"
+    import json
+    await tool(e, "run_skill_script", {"sandbox": "box", "skill": "inspect", "script": "scripts/structure_inspect.py",
+        "argv": ["validate_structure", "--folder", ".", "--file-name", "cnt.extxyz"]},
+        {"exit_code": 0, "stdout": json.dumps({"passed": True, "file": "cnt.extxyz",
+            "content_digest": "original-bytes" if validator_read_original else "overwritten-bytes"})})
+    proof = e.workflow.advance(e, "build", "box", "compare.py", structure_path="cnt.extxyz")
+    if validator_read_original:
+        assert proof["checkpoint"]["selected_candidate"]["version_id"] == "original-version"
+        assert proof["checkpoint"]["selected_candidate"]["execution_sequence"] == 1
+        assert proof["checkpoint"]["execution_sequence"] == 2
+        assert proof["checkpoint"]["candidate_requirement_evidence"][0]["status"] == "reported_pass"
+    else:
+        assert proof["error"]["code"] == "validation_required"
+        assert not e.workflow.checkpoints

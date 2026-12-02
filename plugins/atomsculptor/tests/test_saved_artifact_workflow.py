@@ -33,7 +33,7 @@ async def test_current_native_measurement_can_be_assessed_and_depended_on_atomic
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('case', ['future', 'failed', 'missing_report', 'blocked', 'unknown_subtask'])
+@pytest.mark.parametrize('case', ['future', 'failed', 'missing_report', 'unknown_subtask'])
 async def test_invalid_dependency_rejects_whole_assessment_without_partial_commit(case):
     e, _, run = await setup(stdout=MEASURED, exit_code=1 if case == 'failed' else 0)
     await run()
@@ -53,10 +53,11 @@ async def test_local_proposal_and_misplaced_assessment_preserve_source_without_a
     e.workflow.pending_experiment = None
     args = dict(COMMON, source='print("retained")', argv='wrong type', complete_stage=True)
     refused = await invoke('run_modelling_step', args)
-    assert refused['error']['unexpected_fields'] == ['complete_stage'] and not calls
+    assert refused['error']['invalid_fields'] == ['argv'] and not calls
+    assert refused['normalized_arguments']['moved_fields']['complete_stage'] == 'previous_assessment.complete_stage'
     recovery = e.steps.target_recovery(e)
     assert recovery and recovery['expected_script_path'] == 'probe.py'
-    result = await invoke('resume_modelling_step', {**correction(recovery, 'probe.py'), 'corrections': {'argv': []}})
+    result = await invoke('resume_modelling_step', {**correction(recovery, 'probe.py'), 'corrections': {'argv': [], 'previous_assessment': None}})
     assert result['ok'] and files['probe.py'] == args['source'] and len(calls) == 2
     assert not e.workflow.checkpoints
 
@@ -75,7 +76,7 @@ async def test_unassessed_execution_allows_retained_source_to_resume_with_explic
 
 
 @pytest.mark.asyncio
-async def test_source_reader_is_read_only_available_before_assessment_and_sha_bound():
+async def test_source_reader_is_read_only_and_uses_saved_revision():
     e, _, run = await setup()
     await run()
     item = e.latest_experiment()

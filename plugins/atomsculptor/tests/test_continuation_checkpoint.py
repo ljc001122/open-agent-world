@@ -60,7 +60,10 @@ async def test_failed_script_continuation_rechecks_native_receipt_and_patches_cu
     assert new.script_sources[("box", "build.py")] == live_source
     assert len([row for row in calls if row[0] == "read_sandbox_file"]) == 2
     assert all(row[0] in {"read_sandbox_file", "wait_sandbox_operation"} for row in calls)
-    assert bool(new.workflow.local_repair(new)) == (source_state == "same")
+    assert new.workflow.local_repair(new) is None  # Confirmed code failure does not lock other diagnostics.
+    if source_state == "same":
+        assert new.latest_experiment().exit_code == 1
+        assert new.latest_experiment().command_id == "old-command"
     assert not new.outputs and not new.measurement_reports and not new.confirmed
     repaired = await new.steps.run(new, definitions, invoke, asyncio.Event(), call_id="repair",
         sandbox="box", script_path="build.py", source="", action_mode="patch", edits=[{"old": "value =\n", "new": "value = 1\n"}],
@@ -342,6 +345,7 @@ async def test_runtime_uses_trusted_continuation_reference_not_prompt_text(tmp_p
             assert len(snapshots) > start
             view = snapshots[start]["modelling_workflow"]
             assert view["plan_revision"] == (1 if extensions else 0)
-            assert view["builder_delegation"] == ("available" if extensions else "awaiting_planner")
+            assert view["builder_delegation"] == "available"
+            assert (view["plan"] is not None) == bool(extensions)
     finally:
         database.close()

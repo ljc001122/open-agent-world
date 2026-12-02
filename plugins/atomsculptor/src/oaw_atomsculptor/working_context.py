@@ -32,6 +32,8 @@ class RetrievalProgress:
         self.seen = set()
         self.feedback = None
         self.feedback_calls = set()
+        self.progress_revision = 0
+        self.covered_ranges = {}
 
     def snapshot(self):
         return deepcopy(self.feedback)
@@ -47,10 +49,13 @@ class RetrievalProgress:
         if state != self.state:
             self.state, self.seen = state, {p['call_id'] for p in pages}
             self.feedback, self.feedback_calls = None, set()
+            self.covered_ranges = {}
+            for page in pages:
+                self.covered_ranges.setdefault(_key(page), []).append((page["offset"], page["end"]))
             return
         fresh = [p for p in pages if p['call_id'] not in self.seen]
         self.seen.update(p['call_id'] for p in pages)
-        if (evidence.pending or evidence.executions or evidence.inline_pending or evidence.skill_operations):
+        if evidence.has_pending_native_work():
             self.feedback, self.feedback_calls = None, set()
             return  # Waiting for native work is not a retrieval loop.
         if not fresh:
@@ -67,6 +72,14 @@ class RetrievalProgress:
             for start, end in _merged(ranges):
                 covered = sum(max(0, min(end, right) - max(start, left)) for left, right in prior)
                 new_chars += end - start - covered
+        added_range = False
+        for key, ranges in incoming.items():
+            earlier = _merged(self.covered_ranges.get(key, []))
+            combined = _merged([*earlier, *ranges])
+            added_range |= key not in self.covered_ranges or combined != earlier
+            self.covered_ranges[key] = combined
+        if added_range:
+            self.progress_revision += 1
         if new_chars or any(_key(page) not in visible for page in fresh):
             self.feedback, self.feedback_calls = None, set()
             return  # New pages, changed versions and context restoration are valid.

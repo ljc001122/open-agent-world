@@ -11,7 +11,7 @@ from test_execution_steps import setup
 from test_execution_cycle import history
 from oaw_atomsculptor.harness import HarnessLimits, RunEvidence
 from oaw_atomsculptor.runtime import _ModelTrace, _specialist_task_prompt
-from backend.tests.test_invocation_logs import native
+from backend.tests.test_invocation_logs import native as native
 
 
 @pytest.mark.parametrize('content', [None, NS(), NS(role='user', parts=None),
@@ -54,7 +54,7 @@ async def test_saved_source_reference_reads_exact_revision_and_never_labels_old_
     assert ref['section'] == 'arguments' and ref['pointer'] == '/source'
     assert (await window.read_tool_result(ref['invocation_id'], ref['pointer'], section=ref['section'], limit=8000))['text'] == source
     assert ref['version'] == e.scripts[e.current_script_key].version
-    # A later CAS revision cannot advertise the original full-source argument.
+    # A later source revision cannot advertise the original full-source argument.
     item = e.scripts[e.current_script_key]
     item.version += 1
     e.script_sources[e.current_script_key] += '\n# changed source'
@@ -126,7 +126,7 @@ def test_specialist_preserves_full_unsigned_reasoning_when_adapter_requires_it()
 
 
 @pytest.mark.asyncio
-async def test_large_saved_script_does_not_refill_history_and_host_does_not_trim_it():
+async def test_current_saved_source_survives_frame_replacement_without_history_trimming():
     e, _, run = await setup()
     source = "print('measured')\n" * 6000
     await run(source=source)
@@ -134,13 +134,13 @@ async def test_large_saved_script_does_not_refill_history_and_host_does_not_trim
     req = LlmRequest(contents=history(e.original_request), config=types.GenerateContentConfig())
     before = len(req.model_dump_json())
     e.before_model("structure_builder", req, NS(types=types), 81920)
-    # Native accounting owns compaction. The HOST keeps a bounded excerpt,
-    # rather than reinjecting the full 100K source or cutting history by chars.
+    # Native accounting owns compaction. The current working source is retained
+    # in one replaceable host frame, without cutting the historical exchanges.
     focused = len(req.model_dump_json())
-    assert before < focused and source not in req.model_dump_json()
+    assert before < focused
     assert 'measured-0' in req.model_dump_json() and 'measured-15' in req.model_dump_json()
     head = json.loads(req.contents[-1].parts[0].text.split("\n", 1)[1])["current_saved_source"]
-    assert head["source_chars"] == len(source) and len(head["source_head"]) <= 800
+    assert head["source_chars"] == len(source) and head["source_head"] == source
     assert head["version"] == e.scripts[e.current_script_key].version
     for _ in range(3):
         e.before_model("structure_builder", req, NS(types=types), 81920)
@@ -161,6 +161,15 @@ def test_early_counterexamples_and_reviews_survive_many_newer_successes():
         "stage": "build", "plan_revision": 1, "script_path": "early.py", 'script_version': "a" * 64}]
     e.workflow.review_history.extend({"reason": "later review", "stage": "deliver", "plan_revision": i,
         "script_path": f"later-{i}.py", 'script_version': "b" * 64} for i in range(2, 20))
+    from copy import deepcopy
+    from test_workflow import PLAN
+    e.workflow.plan = deepcopy(PLAN['stages'])
+    from copy import deepcopy
+    from test_workflow import PLAN
+    e.workflow.plan = deepcopy(PLAN['stages'])
+    from copy import deepcopy
+    from test_workflow import PLAN
+    e.workflow.plan = deepcopy(PLAN['stages'])
     e.workflow.index = 1  # Current build contradictions outrank unrelated later delivery reviews.
     checkpoint = e.working_decision()["decision_checkpoint"]
     group = checkpoint["counterexamples"][0]
@@ -192,7 +201,7 @@ async def test_archive_reader_remains_declared_and_readable_while_review_blocks_
 
 
 @pytest.mark.asyncio
-async def test_new_source_advertises_only_new_mode_then_reopens_hash_based_repairs():
+async def test_new_source_advertises_only_new_mode_then_reopens_saved_source_repairs():
     from oaw_atomsculptor.execution_steps import STEP_TOOL_MODES, step_tool_schema
     from backend.agents.context import ContextBudget
     from backend.agents.request_window import RequestWindow, request_usage
@@ -210,7 +219,7 @@ async def test_new_source_advertises_only_new_mode_then_reopens_hash_based_repai
     e.before_model('structure_builder', full, NS(types=types), 81920)
     ds = {d.name: d for t in full.config.tools for d in t.function_declarations}
     assert set(ds) == {'run_modelling_step'}
-    assert 'previous_assessment' not in ds['run_modelling_step'].parameters_json_schema['properties']
+    assert 'previous_assessment' not in ds['run_modelling_step'].parameters_json_schema['required']
     assert full.config.max_output_tokens == 81920
     window = RequestWindow(ContextBudget(128000, 81920), e.trace, 'structure_builder')
     await window.prepare(full)
@@ -220,7 +229,8 @@ async def test_new_source_advertises_only_new_mode_then_reopens_hash_based_repai
     e.before_model('structure_builder', repaired, NS(types=types), 81920)
     ds = {d.name: d for t in repaired.config.tools for d in t.function_declarations}
     assert set(ds) == set(STEP_TOOL_MODES)
-    assert all('previous_assessment' in d.parameters_json_schema['required'] for d in ds.values())
+    assert all('previous_assessment' in d.parameters_json_schema['properties'] for d in ds.values())
+    assert e.current_experiment()['assessment_status'] == 'pending'
     assert repaired.config.max_output_tokens == 81920
 
 
@@ -268,7 +278,7 @@ async def test_source_context_avoids_duplicate_excerpt_but_keeps_distinct_failur
     source = ''.join(f"print({i})\n" for i in range(150))
     await run(source=source)
     head = e._current_source_head('structure_builder')
-    assert head['source_head'] == source[:800] and head['excerpt_source'] == 'source_head'
+    assert head['source_head'] == source and head['excerpt_source'] == 'source_head'
     assert 'source_excerpt' not in head
     key = e.current_script_key
     e.execution_observations[key] = f'File "{key[1]}", line 100\nValueError: bad measured input'

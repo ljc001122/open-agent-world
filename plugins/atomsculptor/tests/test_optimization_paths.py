@@ -1,6 +1,5 @@
 """Regressions for the 2026-10 optimization paths P1-P7; no model API runs."""
 import asyncio
-import hashlib
 import json
 from types import SimpleNamespace as NS
 
@@ -12,9 +11,10 @@ from backend.agents.models import ScopedToolDefinition
 from oaw_atomsculptor.harness import HarnessLimits
 from oaw_atomsculptor.runtime import _ModelTrace, _trim_specialist_history
 from oaw_atomsculptor.delivery import run_delivery_step
-from test_workflow import PLAN, REQUEST, activate, evidence, execute, tool
-from test_execution_actions import request
+from test_workflow import PLAN as PLAN, REQUEST as REQUEST, activate, evidence, execute, tool
+from test_execution_actions import request as request
 from test_execution_steps import prior, setup as step_setup
+import hashlib
 
 
 # ---------------------------------------------------------------- P1: host-filled receipts
@@ -121,7 +121,7 @@ async def test_stable_frame_is_sent_once_and_replaced_only_when_its_facts_change
 
 # ---------------------------------------------------------------- P4: incremental edit hint
 @pytest.mark.asyncio
-async def test_incremental_contract_requires_patch_or_explicit_cas_rewrite_every_time():
+async def test_incremental_contract_requires_patch_or_explicit_rewrite():
     e, calls, run = await step_setup()
     await run()
     for _ in range(2):

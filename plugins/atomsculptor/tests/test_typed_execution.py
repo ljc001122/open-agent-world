@@ -1,7 +1,6 @@
 """Required executable payloads at the actual ADK boundary; no model API calls."""
 import asyncio
 import copy
-import hashlib
 import json
 from types import SimpleNamespace as NS
 
@@ -13,10 +12,11 @@ from jsonschema import Draft202012Validator
 from backend.agents.models import ScopedToolDefinition
 from backend.sandbox.text_edits import apply_text_edits
 from oaw_atomsculptor.execution_steps import typed_step_functions, STEP_TOOL_MODES
-from oaw_atomsculptor.harness import HarnessStopped
 from test_execution_actions import request, prepare, declarations
 from test_execution_steps import prior, setup
 from test_workflow import evidence, activate, tool, PLAN, execute
+import hashlib
+from oaw_atomsculptor.harness import HarnessStopped
 
 
 COMMON = dict(sandbox="box", script_path="probe.py", question="Measure one input",
@@ -67,7 +67,8 @@ async def test_required_payloads_survive_sdk_declaration_and_host_projection():
 
 async def native_sdk_fixture(*, write_error=False):
     e = evidence()
-    defs = [ScopedToolDefinition("operation:" + n, n, "Native fixture")
+    defs = [ScopedToolDefinition("operation:" + n, n, "Native fixture", input_schema={
+                "properties": {"timeout_seconds": {"type": "number"}}} if n == "execute_command" else None)
             for n in ("write_sandbox_text_file", "execute_command")]
     e.configure_tools(defs); await activate(e, delivery="report"); e.steps.available = True
     files, calls = {}, []
@@ -181,10 +182,11 @@ async def test_repeated_argument_errors_never_become_scientific_planner_review()
     for _ in range(3):
         response = await invoke("run_modelling_step", dict(COMMON))
         assert response["error"]["kind"] == "argument_validation"
+        for row in e._rejected_actions.values(): row['feedback_offered'] = True
     assert not calls and not files and e.execution_sequence == 0
     assert e.workflow.host_signal is None and e.workflow.review_request is None
-    with pytest.raises(HarnessStopped, match="argument error, not a script or dependency failure"):
-        prepare(e, request())
+    prepare(e, request())
+    assert e._protocol_handoff['tool'] == 'run_modelling_step' and e.block_reason is None
     assert e.closeout_checkpoint("argument failure")["argument_issue"]["fields"] == ["source"]
 
 
@@ -240,3 +242,46 @@ def test_malformed_objective_never_crashes_the_native_receipt_observer(value, di
     from oaw_atomsculptor.harness import RunEvidence
     metric = {"name": "residual", "value": value, "direction": direction}
     assert RunEvidence._stdout_objective(json.dumps({"oaw_measurements": {"objective": metric}})) is None
+
+
+@pytest.mark.asyncio
+async def test_misplaced_explicit_decision_and_resume_fields_work_through_real_sdk():
+    e, files, calls, invoke = await native_sdk_fixture()
+    assert (await invoke('run_modelling_step', dict(COMMON, source='print(1)')))['ok']
+    args = dict(COMMON, edits=[{'old':'1','new':'2'}], outcome='continue',
+                previous_assessment={'measurement':'The saved input was measured'})
+    patched = await invoke('patch_modelling_step', args)
+    assert patched['ok'] and files['probe.py'] == 'print(2)' and len(calls) == 4
+    assert patched['normalized_arguments']['moved_fields'] == {'outcome':'previous_assessment.outcome'}
+    rejected = await invoke('patch_modelling_step', dict(COMMON, unsupported_metadata='misplaced plan method',
+        edits=[{'old':'2','new':'3'}], previous_assessment=prior(e)))
+    recovery = rejected['error']['recovery']
+    resumed = await invoke('resume_modelling_step', {'subtask_id':recovery['subtask_id'],
+        'script_path':'probe.py', 'timeout_seconds':300, 'previous_assessment':prior(e)})
+    assert resumed['ok'] and files['probe.py'] == 'print(3)' and len(calls) == 6
+    assert resumed['normalized_arguments']['moved_fields']['timeout_seconds'] == 'corrections.timeout_seconds'
+
+
+@pytest.mark.asyncio
+async def test_argument_failures_follow_target_and_issue_without_counting_unrelated_reads():
+    e, files, calls, invoke = await native_sdk_fixture()
+    for path in ("a.py", "b.py", "c.py"):
+        result = await invoke("run_modelling_step", dict(COMMON, script_path=path))
+        assert result["error"]["fields"] == ["source"]
+        assert e.steps.argument_failures == 1 and e.block_reason is None
+    # Changed missing fields get their own correction, on the same script.
+    await invoke("run_modelling_step", dict(COMMON, script_path="c.py", unsupported_metadata="unsubmitted"))
+    assert e.steps.argument_failures == 1 and e.block_reason is None
+    for _ in range(2):
+        for row in e._rejected_actions.values(): row['feedback_offered'] = True
+        await invoke("run_modelling_step", dict(COMMON, script_path="c.py", unsupported_metadata="unsubmitted"))
+    assert e.steps.argument_failures == 3 and e._protocol_handoff and e.block_reason is None
+    assert not calls and not files
+
+
+@pytest.mark.asyncio
+async def test_descriptive_method_does_not_block_real_sdk_execution():
+    e, files, calls, invoke = await native_sdk_fixture()
+    result = await invoke('run_modelling_step', dict(COMMON, source='print(1)', method='Measure saved inputs'))
+    assert result['ok'] and len(calls) == 2 and files['probe.py'] == 'print(1)'
+    assert 'method' in result['normalized_arguments']['moved_fields']

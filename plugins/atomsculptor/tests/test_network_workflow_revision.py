@@ -1,5 +1,4 @@
 """Receipt and recovery regressions, with local fixtures and no model API."""
-import hashlib
 import asyncio
 import json
 from copy import deepcopy
@@ -9,10 +8,11 @@ import pytest
 from google.genai import types
 
 from oaw_atomsculptor.execution_steps import argument_error
-from oaw_atomsculptor.harness import HarnessStopped
 from test_execution_steps import setup, prior
 from test_measurement_handoffs import record, execute, artifact
 from test_workflow import PLAN, REQUEST, evidence, activate, tool
+import hashlib
+from oaw_atomsculptor.harness import HarnessStopped
 
 
 @pytest.mark.parametrize("path", ["/outside.py", "../outside.py", "scripts/../outside.py"])
@@ -147,7 +147,8 @@ async def test_review_inputs_use_producer_receipts_and_manifest_names_do_not_mak
     assert await tool(e,"finish_task",{"result":changed},"Task completed.",role="planner") == "Task completed."
     assert e.working_decision()["current_subtask"]["expected_output"] == "One measured pair"
     denied = await first(script_path="minimal.py",previous_assessment=prior(e))
-    assert denied["error"]["code"] == "planned_inputs_required"
+    assert denied["error"]["code"] == "step_input_changed"
+    assert not denied["error"]["command_dispatched"]
     definitions = [ScopedToolDefinition("operation:"+n,n,"native") for n in ("write_sandbox_text_file","execute_command")]
     e.configure_tools(definitions)
     calls=[]; files={}

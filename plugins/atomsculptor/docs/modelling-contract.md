@@ -4,6 +4,28 @@ For installation and ordinary use, see the [Pack guide](../README.md). This
 reference covers native modelling tools and evidence validation. Agent-generated
 results still require scientific review.
 
+## Acceptance and recovery
+
+When executed evidence leaves a requested outcome unsupported and no new
+discriminating experiment is justified, Builder or Planner can finish with
+`status=blocked`, saved artifact paths and measured unmet clauses. This preserves
+partial work while the build checkpoint stays incomplete. Review can conclude
+with that limitation.
+
+Parameter failure counts follow the actual tool, Sandbox, script path, plan
+revision and invalid field set. An unrelated read does not clear that count.
+Use the retained action's `resume_modelling_step` receipt to correct execution
+fields without regenerating code. An uncommitted new-file action can correct
+`corrections.sandbox` to an explicitly authorized Sandbox; saved-source repairs
+and unknown native effects cannot be moved this way. A different new or rewrite action needs its
+own source. An existing saved script can use patch or rerun.
+
+`scientific_acceptance.scope=registered_requirements_only` qualifies all verdicts.
+`covered` means the registered requirements have passing receipts.
+`unregistered` means no original clauses or axis-specific PBC requirement were
+registered. The final reply and report preserve that unknown acceptance scope.
+Flat integer coverage records support up to 128 regions.
+
 ## Execution and delivery
 
 The skill package intentionally makes no attempt to create virtual environments,
@@ -120,14 +142,23 @@ The step's question/expected_output/stop_condition can be inherited from the
 current pending action or its latest completed step. Inheritance is restricted
 to the same plan revision, stage, Sandbox and target; the HOST preview and SDK
 required-field projection use the same full source. Different targets or stale
-plans require their own fields, rather than copying a truncated preview.
+plans may provide their own descriptions; question, expected_output and stop_condition are optional and do not gate code execution.
+A combined assessment and next action may supply these explicit fields once in
+`previous_assessment.next_experiment` when its artifact matches `script_path`.
+Normalization occurs before required-field validation and SDK defaults. For a matching
+next-experiment artifact, its question/expected_output/stop_condition are the canonical
+descriptions; duplicate top-level prose is normalized with a receipt note. Conflicting
+source, paths, inputs, timeouts or scientific decisions are not resolved by choosing a value.
 
 Builder handoffs and host snapshots focus the current stage; acceptance checks from
 all stages and the exact original request stay available. Planner/coordinator retain
 the full plan. Unsigned delegation advice is normalized at the accepted-call boundary;
-signed provider parts remain intact. The current phase narrows tools and assessment
-schemas: required assessment fields are genuinely required, and rejection diagnostics
-identify each missing/oversized field. Independent reads may be parallel, but batches
+signed provider parts remain intact. Builder uses one stable schema catalog for
+probe/build and a smaller stable catalog for deliver/complete. Shared schema generation
+preserves stage/outcome meanings and native validation field names. Each dynamic
+evidence frame lists currently allowed tools and whether initial_plan or
+previous_assessment is required. Native dispatch guards determine which actions may execute. Declaration is not permission to bypass a stage.
+Host validation reports missing or invalid fields. Independent reads may be parallel, but batches
 containing state-changing or unknown calls return a structured denial for those
 call IDs, while independently authorized reads may execute. The model response,
 including signed parts, is retained rather than regenerated wholesale. Unknown
@@ -166,14 +197,18 @@ text has concise style targets, with a separate 12,000-character resource bound;
 slightly exceeding a style target does not discard an otherwise usable program.
 Tool declarations publish that hard bound. Exact edits share OAW's native schema
 and executor (1–20 edits, nonempty old text, exact single matches); no second edit
-policy is maintained. Omitted or empty input_artifacts both mean no inputs.
+policy is maintained. Omitted input_artifacts inherit explicitly planned input_paths; an explicit list, including [], selects this execution’s inputs instead.
 Assessment argument errors identify missing/invalid fields and their
 previous_assessment paths before any saved source is replaced or executed.
 Before saved source exists, advance_modelling_stage(stage='refine', reason=...,
-next_experiment=...) can narrow the current action. It reuses the existing action
+next_experiment=...) can narrow the current action. A saved consumer blocked on
+missing artifact receipts may also use this action to select a separate producer
+or report-only registration step. That step declares its own already available
+inputs; it must not depend on the file it is about to register. The consumer's
+saved source and previous action remain retained for the subsequent handoff. It reuses the existing action
 and dependency validator, preserves stage goals/checks and plan revision, and
 records no execution, assessment or completion. Pending/unknown effects, review
-and existing saved work must be resolved through their ordinary receipt paths.
+and existing executions must be resolved through their ordinary receipt paths.
 Continuation uses the same authorized Skill and save/execute routes after native
 Sandbox readiness; it does not impose a separate tool subset solely because an
 action was restored. Inline previews carry received-result character counts and
@@ -190,10 +225,13 @@ it neither rewrites a ready/continue judgment nor forces a Planner delegation.
 Checkpoint validation still rejects failed checks, reported contradictions,
 unverified files and missing read-back. Known question/expected_output/stop_condition
 fields can be omitted only for the matching current subtask; the host fills them.
-Once an assessment is recorded, step declarations omit its nested schema.
-During probe/build, finish_task publishes status-dependent result shapes.
+Step declarations remain stable after an assessment is recorded; omit the already
+recorded previous_assessment when executing the next step. During probe/build,
+finish_task accepts status-dependent results through a stable role schema.
 subtask_complete requires next_experiment and accepts only the optional native
-receipt IDs; measurements and saved paths are host-filled. Review uses reason;
+receipt IDs; the host validates these fields, and fills measurements/saved paths.
+Review uses reason; when it is omitted, only a matching recorded Builder
+needs_plan_review assessment can supply it, with its source recorded.
 blocked/failed can carry limitations. Final-delivery instructions apply after
 the requested delivery rather than to these local returns. Planner receives
 the native Task Board operation names only when graph-authorized; Builder
@@ -215,9 +253,14 @@ saved source with required full `source` and an optional reason; `rerun_modellin
 reuses saved bytes. Sample/search records the actual execution scope; a prior sample
 is recommended, not required. A scope label alone changes no inputs or evidence.
 Code must be in actual tool arguments, never only in reasoning text. Argument errors
-return precise missing/invalid fields and focus the next tool declaration on that
-contract. Repeated argument failures terminate with an unfinished native checkpoint;
-they do not trigger scientific replanning or pretend Python executed. Missing patches, identical rewrites and cancelling edits never start code.
+return precise missing/invalid fields and focus guidance on that contract while keeping
+the phase catalog stable. The original step tool, resume and assessment-only observe
+remain callable when repairing a missing assessment. Resume never loses the retained
+proposal or changes a planned target after a refusal before save/dispatch.
+An unchanged rejected specialist action after corrective feedback returns its evidence
+through native finish_task to the coordinator. This closes the delegation, not the
+scientific workflow; actual task blockers still remain blocked. Only a host-registered
+call can use this local handoff. No failed call is reported as executed or scientifically accepted. Missing patches, identical rewrites and cancelling edits never start code.
 An unchanged failed source with unchanged arguments and observed environment
 cannot silently rerun. Retired incremental_edit_hint settings are discarded
 when loading old cards; they do not appear in new configuration schemas.
@@ -305,7 +348,10 @@ Failed coverage or hard constraints prevent
 an objective from counting as improvement or advancing build; passing self-reported
 checks still does not replace independent validation. A changed measurement
 definition starts a separate comparison series. Legacy objective-only records
-remain readable.
+remain readable. Check and artifact lists retain all entries within the existing
+bounded measurement record; their lengths are not additional acceptance limits.
+The `extxyz` layout format is normalized to `xyz`, retaining the original dataset
+identity and its validation.
 
 Intermediate coordinate files can report `artifacts=[{path,units,frame,components,layout}]`
 inside `oaw_measurements`. `frame` contains `origin` and three `axes` expressed in
@@ -313,8 +359,9 @@ the saved coordinate system, after translations; `components` contains stable
 component names and nonnegative counts, with identities also persisted in the data.
 Zero represents a genuinely absent optional component; negative counts remain invalid.
 The host binds the metadata to the native producer command and exposes it as
-`artifact_handoffs`. Consumers declare exact `input_artifacts` paths and
-a new `input_manifest_path` that their script loads. The composite writes that
+`artifact_handoffs`. Consumers may declare exact `input_artifacts` paths or inherit them from the
+matching plan. The host chooses an internal manifest path when `input_manifest_path`
+is omitted; the script loads it with load_inputs. The composite writes that
 manifest, passes its path via the host-owned `--oaw-input-manifest` argument, and
 runs a small host-authored file/layout inspection through existing authorized
 Sandbox operations before dispatching modelling. Missing or invalid inputs block modelling;
@@ -469,17 +516,20 @@ Configure model action limits with `model_action_seconds`,
 These action controls apply to staged team modelling; typed panel operations and
 explicit direct Builder mode keep their existing behaviour. A model that still
 cannot act ends with an explicit failure rather than an unbounded reasoning loop.
-Output-limit recovery permits one report/action retry. Truncated tool calls never
-dispatch. The selected OAW model sets the per-request output limit; reasoning may
-consume that allowance on compatible providers. `specialist_output_tokens` and
-`recovered_action_output_tokens` default to null, inheriting that limit. Explicit
-role caps can lower it. There is no cumulative Run output-token budget, and token
-usage does not shrink the next request's allowance.
+Output-limit recovery permits one report/action retry. A truncated first
+coordinator response without a tool call retries with the advertised specialists
+and a short delegation instruction. Truncated tool calls never dispatch.
+The coordinator and specialists inherit the per-request limit selected in OAW
+by default. Reasoning may consume that allowance on compatible providers.
+`coordinator_output_tokens`, `specialist_output_tokens`, and
+`recovered_action_output_tokens` default to null. Explicit caps can lower the
+limit. There is no cumulative Run output-token budget.
 
 Retired `harness.max_output_tokens` and `closeout_reserve_tokens` fields are dropped
 when old cards load. The exact former 16384 specialist / 65536 cumulative / absent
-or 4096 recovery default policy becomes inherited per-request limits. Customized
-role caps remain supported. Request deadlines and the stream watchdog apply
+or 4096 recovery default policy becomes inherited per-request limits.
+The former serialized coordinator default of 4096 also migrates to null.
+Other custom role caps remain supported. Request deadlines and the stream watchdog apply
 independently of token limits.
 
 Recovery replaces the prior host evidence snapshot while retaining user input,
@@ -552,3 +602,249 @@ symmetry and explicit-calculator instruments. Update external Skill
 cards manually when using them instead of the built-in package. Interface
 catalogue entries are unverified drafts; selecting one must validate and convert
 the saved file before importing it.
+
+
+Before a custom plan is committed, the host reports `unplanned`, not `probe`.
+Authorized Skills can run directly and retain native output receipts without a
+wrapper script or a synthetic probe. Their success does not confer independent
+validation or complete a custom checkpoint. A later custom script submits its
+plan with its first action and may consume those retained Skill outputs.
+
+Native history export enumerates retained versions from the persistent Artifact
+journal, independently of recent Sandbox command history. Both CLI and Report
+use that same query. A version can remain readable even when its command exit
+status is unknown; the archive preserves that distinction. Report attaches
+these exact versions, never current same-name files in their place.
+
+
+### Delivery correction and execution-field placement
+
+Deliver-stage next-action guidance follows the committed document/files/report
+mode. `advance_modelling_stage(stage="refine", delivery="document", reason=...)`
+can correct a mistaken delivery mode before completion, without reopening build,
+changing its checks or replaying its validation. The requested mode is still
+chosen by the model from the original request. Native authorization is checked;
+pending effects and document read-back obligations cannot be discarded. Stage
+`deliver` continues to complete the checkpoint, with a target for document delivery.
+
+The argument callback canonicalizes unambiguous explicitly supplied assessment
+fields into previous_assessment and resume fields into corrections. Conflicting
+values are rejected atomically; the host never chooses outcome. The receipt records
+moved fields. Initial custom plans may omit planned status and the stage-derived
+experiment scope; explicit contradictory values still fail validation.
+
+After output-limit recovery accepts a refined next action, the existing outbound
+projection retains that action and its input/check/helper facts until a native
+execution advances the state. Unsigned speculative history can be replaced on the
+outbound copy; system rules and original user request remain, and provider-bound
+history is preserved. Reading or refining does not create another retry allowance.
+
+ExtXYZ helpers reject reserved aliases and non-round-trippable label text before
+writing; the existing geometry/array round-trip check remains. Periodic validation
+can return a verified overlap_witness before dense neighbor allocation. Its other
+measurements are explicitly uncomputed, and the witness is not a global minimum.
+
+Document label/layer text uses the existing structure-inspect bridge's
+_read_strings/_write_strings encoding. This change does not replace that encoding
+or restrict document labels; the early guard applies to unsupported raw custom
+ExtXYZ arrays. Encoded document arrays continue to round-trip unchanged.
+
+### Editing and read-back checks
+
+A saved script may be corrected before execution. Only a script with an actual
+running or in-flight command is protected against concurrent editing; repeated
+saves alone do not end a Run. Finished experiments still require assessment.
+
+A delivery checker receives the staged document as `argv[1]`. When the authorized
+Skill runner is available, `argv[2]` is the same revision converted to extxyz by
+`from_atomsculptor_document`; use `ase.io.read` and existing ASE geometry routines.
+A conversion failure preserves the imported revision and stops before the checker.
+Output is one JSON object with boolean `checks` and optional `values`. Previously
+written checkers reading `argv[1]` continue to work.
+
+Acceptance summaries expose `plan_checks` with their existing IDs, observed
+status and original-clause mapping. `mapping=unmapped` means a plan check has
+no verbatim source association, not that it was never checked. Only explicitly
+associated original clauses appear in `requirements`; `covered` is limited to
+that registered scope. No semantic equivalence or scientific pass is inferred
+from a translated plan.
+
+A staged document may contain nullable occupancy. Reverse conversion omits an
+all-unknown occupancy column and preserves mixed unknown/zero/fractional values
+with a per-atom presence mask; unknown values are not inferred scientific data.
+Conversion failures are dependency blockers, not failed scientific checks.
+Retrying delivery without repeating readback_script reuses that revision's
+registered checker. Probe/build assessment gates do not govern delivery checker
+execution. A real checker command failure remains repairable; native pre-dispatch
+rejections retain their original error type and issued correction.
+
+After a confirmed delivery completes the workflow, Builder normally reads and
+reports. Before its current delegated task returns, an observed structure defect
+can explicitly reopen build with `reopen_modelling_build(reason=...)`. Once the
+delegated task has closed, repair requires a new task; an old Run is not rewritten. Saved comparison reports
+can be read without executing code or importing again. Read-argument errors do not
+invalidate that delivery or enter the execution rejection fuse. Other task and
+Sandbox permissions remain enforced by native OAW tools.
+
+`expected_pbc` accepts exactly three `T`, `F` or `*` flags, as in the native
+validator. Invalid formats return field-level contract feedback before dispatch,
+not a dependency failure or a scientific verdict. A non-continue stage decision ignores an attached `next_experiment` and reports
+that it was not scheduled. The explicit outcome and measurements still go through
+the existing receipt and scientific checks.
+
+Delivery resolves its selected Sandbox/file from the build checkpoint even when
+that checkpoint lacks a saved version. A missing version never authorizes a different
+file. Native failures and pre-dispatch selection errors retain different classifications.
+
+Omitted inputs inherit explicitly planned input_paths and still pass the native guard.
+The host chooses an internal manifest path when omitted. Explicit conflicting fields
+remain visible errors. Recovery does not require resubmitting an already recorded
+assessment. Call load_inputs before a script's own argparse; it consumes only the
+host-owned manifest flag. Never precreate the host's input manifest.
+
+The current saved script is projected from its actual post-patch snapshot. For a
+known tight context, existing OAW request accounting selects a stable excerpt for
+that version; explicit retrieval and signed history remain governed by native policy.
+Source reads can combine an intersected line range/symbol with a query. End lines
+beyond EOF are clipped, while invalid starts and reversed ranges remain errors.
+
+Current-stage probe/build completion may omit the execution locator: the host
+resolves only the latest matching stage/plan receipt and never overrides a
+conflicting explicit locator. Scientific failure reports retain their actual
+measurement or model-observation source.
+
+Explicit corrections use advance_modelling_stage(stage="refine", reason=...).
+An outcome/assumption_invalid correction retains the previous assessment and
+native measurements. In probe/build, explicit outcome or assumption_invalid
+selects assessment correction: supply outcome, assumption_invalid and reason;
+unused structure_path/target fields do not change candidate selection. A
+structure_path selection correction in deliver must pass
+the same build evidence and independent file validation; after import it also
+requires the confirmed target explicitly and starts a new revision-based delivery.
+Unknown work, unresolved imports and scientific failures are never bypassed.
+
+Ordinary files resolve from existing native file/script/output receipts, not from
+scientific metadata or filenames guessed from code. File guards still inspect them.
+A repeated cache request returns old evidence once, then unchanged_execution;
+repeat_purpose still requests a real repeated experiment. Completion handoffs ask
+only for missing report facts and preserve native read permissions.
+
+Read-back receipts expose the last confirmed checker source version, command,
+revision, previous check history and changed check names/verdicts. These diffs do
+not assert unchanged semantics. Native archives remain the source of full script
+and output history. Converter receipts report available arrays/document fields;
+calculators and arbitrary ASE arrays/constraints are not silently promised to survive.
+
+
+Explicit build repairs retain the superseded build/delivery checkpoints, document
+revisions and read-back checker receipts in checkpoint_history and native events.
+The active build-dependent receipts are retired; original requirements and earlier
+probe evidence remain. A new execution, candidate validation and live revision
+import/read-back establish the repaired result. Pending/unknown operations and
+unconfirmed imports must be reconciled before reopening.
+
+Candidate reselection in deliver or complete (before specialist closeout) can call
+validate_modelling_artifact directly on a produced artifact. Selecting a different
+validated candidate reopens delivery alone, retaining build evidence and prior
+confirmed revisions in checkpoint history; it does not require rerunning construction. Missing
+validation feedback names the exact file and next callable action. A delivery-mode
+refinement to the current mode returns changed=false and produces no correction
+event; repeating it returns actionable unchanged_delivery_mode feedback without
+closing the repair path. Delivery exposes only role-relevant operations under native authorization.
+
+An identical failed read-back check on the same document revision, saved checker,
+saved inputs and environment reuses its failure receipt without restaging or
+executing. It offers checker correction or explicit build repair, rather than
+terminating the task as a repeated protocol failure. repeat_purpose requests a real
+repeated measurement. Checker versions and removed/renamed checks are shown in
+scientific_acceptance when the checker changes; a passing revised checker does
+not independently prove semantic equivalence. Legitimate fixes to an overstrict
+or incorrect checker remain possible without a mandatory review loop.
+
+A full-source rewrite targeting a new script path is normalized to new and recorded
+as normalized_from=rewrite. The native new-file write still refuses existing files
+and enforces workspace permissions; it never silently enables overwrite.
+
+
+Initial Sandbox readiness is observed once through the native authorized inspect
+operation when its target is unique. This is host evidence, not a model function
+exchange or permission grant. Ambiguous targets remain for explicit selection,
+and native execution still enforces live state/permissions. Unknown state does
+not turn the delegation into an inspect-only task. A stopped target's preparation
+action preserves the original instructions/history and continues the same task.
+A ready, executable graph gets one factual correction for unsupported initial
+closeout; real infrastructure failures and subsequently stated blockers still
+return normally. New unfinished Builder delegations reset their own closed flag,
+while complete/report-only delegations cannot reopen already returned work.
+
+Optional repeat_purpose blanks mean omitted, not an intentional repeated command.
+Optional initial expected_pbc null/blanks are absent; incremental null omissions
+retain already committed boundaries. Plan-stage errors identify actual IDs and
+missing fields without suggesting calculation changes.
+
+Independent file validation and scientific selection eligibility are separate.
+Delivery/reselection advice uses the actual checkpoint evidence gate, so a file
+can validate successfully without being an eligible scientific winner. Responses
+identify that remaining gate and available candidate paths instead of promising
+that another validation necessarily enables reselection.
+
+Python patch preview first uses OAW exact sequential replacements. A unique
+whole-line match with a uniform indentation offset can be normalized only outside
+multiline strings, without tabs or a broken resulting syntax. The normalization
+is recorded and the native write still checks the resulting exact old text.
+Ambiguous locations, nonuniform suite indentation and mid-line argument fragments
+return bounded local diagnostics, not guessed edits or whole-script rewrites.
+
+Read-back tools expose a compact document contract from StructureDocument itself;
+Skills 0.1.26 includes the same generated reference. Revision belongs to the native
+receipt, not the JSON file. emit_checks reuses the existing NumPy serializer with
+the current checks/values envelope; it does not reinterpret numeric/string verdicts
+or replace unavailable scientific data with passing checks.
+
+### Input recovery and saved-file delivery
+
+Omitted or null `input_artifacts` inherits the planned `input_paths`. An explicit list, including `[]`, selects this execution's inputs instead; task dependencies and scientific checks still apply. Declared inputs need native file receipts and the native byte guard. For an already saved ordinary report JSON, `read_sandbox_file` can establish the receipt; scientific artifact registration is unnecessary. A refused, unexecuted action retains its identity and source through `resume_modelling_step`.
+
+Ordinary file delivery means saving the requested files and returning their actual Sandbox-relative paths. Saved-file receipts do not imply conversation attachments or scientific acceptance. Explicit attachment/download requests use authorized `publish_artifact`, also available after workflow completion. Missing publication permission is reported without rebuilding a completed structure. Report Agent's explicit attachment contract is unchanged.
+
+
+### Recovery reachability and evidence roles
+
+The final provider request preserves the authorized reads and refine route advertised by ExecutionActions during retained-action recovery. A confirmed nonzero exit can be followed by a separate diagnostic script after assessment; measurement-format repair still points to its producer. Pending or unknown native execution is never replayed. Repeat detection confirms feedback in the actual outbound request when a model response arrives, rather than marking every earlier rejection as seen on any new turn.
+
+Prepared Python commands and Python Skills use unbuffered output. Existing OS deadline and byte-capture limits remain in effect; this preserves flushed progress, not unsaved search state. A timeout with empty output states that measurements/progress are unknown and directs inspection of saved files.
+
+An ordinary auxiliary command following a candidate, with no scheduled experiment and no new measurement envelope, is retained as supporting_check; it cannot replace the latest construction experiment. New scheduled/composite experiments and measurement-producing scripts retain their experiment role. No filenames or material-specific rules determine the role.
+
+`metadata.unmet_original_requirements` is for unmet original requirements. Method limitations and stage-local future work belong in `metadata.method_limitations` and `metadata.deferred_requirements`. To correct a previously saved declaration in deliver/complete, use `advance_modelling_stage(stage="refine", reason=..., requirement_updates=[{statement: <exact existing declaration>, classification: "limitation" | "derived_check_error" | "pending_document_readback" | "unmet", reason: ...}])`. Original statements, classification history, scientific check verdicts and native receipts remain retained. Pending document delivery remains unmet until native confirmation of the imported revision. Classification is a model claim, not independent validation, and cannot clear failed registered checks or a failed read-back checker.
+
+
+## Review handoffs and continuation receipts
+
+Before a review has actually been submitted, Builder can explicitly correct its
+recorded outcome with `advance_modelling_stage(stage="refine", outcome=...,
+assumption_invalid=..., reason=...)`, without next_experiment. This retains decision
+history and does not clear measured failures. An already submitted/pending review
+must still be handled by Planner.
+
+Only successful native finish_task commits a specialist handoff. ADK task mode may
+return its pre-normalization arguments; coordinator context projects the accepted
+result only for that exact parent call ID, preserving native_task_output beside it.
+The SDK's generic instruction to ask the conversation user is replaced locally for
+delegated specialists with a return-to-coordinator instruction; the SDK installation
+is not modified.
+
+Continuation checkpoints retain delivery_receipts as history. Live authorized
+document inspection can reconfirm the same revision; this does not validate current
+file bytes or rerun a historical checker. Unresolved imports are never replayed.
+Current build source is restored by authorized native file reads, allowing the
+existing reopen_modelling_build path after pending effects/revisions are resolved.
+A successful partial text read is sufficient for an ordinary input file receipt;
+scientific acceptance and the native input-byte guard remain separate.
+
+A malformed producer measurement envelope can be repaired at its Run-owned source
+while a scheduled verifier remains pending; the producer repair does not consume
+the verifier contract or inherit the verifier's inputs. Executing the scheduled
+verifier is also allowed. Checkpoint gates still reject malformed or failed evidence.
+An unused requirement_updates=[] means no classification. Nonempty updates report
+the precise phase/field prerequisite and never clear failed scientific checks.

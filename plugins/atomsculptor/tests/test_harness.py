@@ -11,9 +11,9 @@ from oaw_atomsculptor.harness import HarnessLimits, RunEvidence
 from oaw_atomsculptor.runtime import _ModelTrace, _model_callbacks, _trim_specialist_history
 
 
-def evidence(**options):
+def evidence(*, direct_builder=False, **options):
     return RunEvidence(_ModelTrace(asyncio.Queue()), "Use 80 carbon atoms; do not call a nanotube generator.",
-                       HarnessLimits(**options))
+                       HarnessLimits(**options), direct_builder=direct_builder)
 
 
 async def invoke(guard, name, args, response, *, call_id="call"):
@@ -44,21 +44,22 @@ def test_real_adk_parts_keep_source_ids_signatures_and_failed_execution():
 
 
 @pytest.mark.asyncio
-async def test_repeated_successful_writes_require_execution_then_stop():
+async def test_repeated_source_corrections_are_saved_without_forced_execution():
+    from test_workflow import activate
     guard = evidence()
-    args = {"sandbox": "box", "path": "build.py", "content": "print(1)\n"}
-    for _ in range(2):
-        assert await invoke(guard, "write_sandbox_text_file", args, {"written": 9}) == {"written": 9}
-    blocked = await invoke(guard, "write_sandbox_text_file", args, {"written": 9})
-    assert blocked["error"]["code"] == "execution_required"
-    assert guard.scripts[("box", "build.py")].version == 1
-    with pytest.raises(AgentRuntimeError, match="repeated overwrite"):
-        await invoke(guard, "write_sandbox_text_file", args, {"written": 9})
+    await activate(guard)
+    for version in range(5):
+        source = f"print({version})\n"
+        args = {"sandbox": "box", "path": "check.py", "content": source}
+        assert await invoke(guard, "write_sandbox_text_file", args, {"written": len(source)}) == {"written": len(source)}
+    item = guard.scripts[("box", "check.py")]
+    assert item.version == 5 and item.phase == "written"
+    assert guard.script_sources[("box", "check.py")] == "print(4)\n"
 
 
 @pytest.mark.asyncio
 async def test_probe_and_rejected_execute_do_not_clear_unexecuted_writes():
-    guard = evidence()
+    guard = evidence(direct_builder=True)
     args = {"sandbox": "box", "path": "build.py", "content": "print(1)\n"}
     await invoke(guard, "write_sandbox_text_file", args, {"written": 9})
     await invoke(guard, "execute_command", {"sandbox": "box", "argv": ["wc", "-c", "build.py"]}, {"exit_code": 0})
@@ -77,7 +78,9 @@ async def test_probe_and_rejected_execute_do_not_clear_unexecuted_writes():
 
 @pytest.mark.asyncio
 async def test_running_command_blocks_overwrite_and_wait_correlates_result():
+    from test_workflow import activate
     guard = evidence()
+    await activate(guard)
     args = {"sandbox": "box", "path": "build.py", "content": "print(1)\n"}
     await invoke(guard, "write_sandbox_text_file", args, {"written": 9})
     await invoke(guard, "execute_command", {"sandbox": "box", "argv": ["python3", "build.py"]},
@@ -87,12 +90,17 @@ async def test_running_command_blocks_overwrite_and_wait_correlates_result():
                  {"exit_code": 0, "command_id": "op"})
     item = guard.scripts[("box", "build.py")]
     assert item.phase == "executed" and item.command_id == "op"
+    assessed = guard.workflow.advance(guard, "observe", "box", "build.py", hypothesis="Measured probe",
+        measurement="Command op completed with exit 0", outcome="continue", next_step="Correct the source")
+    assert assessed["ok"]
     assert await invoke(guard, "write_sandbox_text_file", args, {"written": 9}) == {"written": 9}
 
 
 @pytest.mark.asyncio
 async def test_parallel_write_is_blocked_while_execute_tool_is_in_flight():
+    from test_workflow import activate
     guard = evidence()
+    await activate(guard)
     args = {"sandbox": "box", "path": "build.py", "content": "print(1)\n"}
     await invoke(guard, "write_sandbox_text_file", args, {"written": 9})
     hooks = guard.tool_callbacks("structure_builder")
@@ -148,7 +156,7 @@ async def test_identical_dependency_failures_stop_before_another_model_request()
 
 @pytest.mark.asyncio
 async def test_import_requires_matching_read_back_before_confirmed_notice():
-    guard = evidence()
+    guard = evidence(direct_builder=True)
     await invoke(guard, "import_atom_structure_file", {"target": "structure"}, {"revision": 4})
     await invoke(guard, "inspect_atom_structure", {"target": "structure"}, {"revision": 3})
     notices = []
@@ -164,7 +172,7 @@ async def test_import_requires_matching_read_back_before_confirmed_notice():
 
 @pytest.mark.asyncio
 async def test_data_file_edits_do_not_require_python_execution():
-    guard = evidence()
+    guard = evidence(direct_builder=True)
     for _ in range(4):
         assert await invoke(guard, "write_sandbox_text_file", {
             "sandbox": "box", "path": "notes.json", "content": "{}"}, {"written": 2}) == {"written": 2}
@@ -206,7 +214,7 @@ async def test_process_failures_are_scoped_to_command_and_stop_repetition():
 @pytest.mark.asyncio
 async def test_custom_output_requires_trusted_validation_and_conversion():
     import json
-    guard = evidence()
+    guard = evidence(direct_builder=True)
     write_args = {"sandbox": "box", "path": "build.py", "content": "print(80)\n"}
     await invoke(guard, "write_sandbox_text_file", write_args, {"written": 10})
     report = {"passed": True, "file": "cnt.extxyz"}
@@ -235,7 +243,7 @@ async def test_custom_output_requires_trusted_validation_and_conversion():
 @pytest.mark.asyncio
 async def test_skill_candidate_cannot_bypass_independent_validation_without_custom_python():
     import json
-    guard = evidence()
+    guard = evidence(direct_builder=True)
     args = {"sandbox": "box", "script": "scripts/interface_builder.py", "argv": ["create_interface"]}
     await invoke(guard, "run_skill_script", args, {"exit_code": 0, "stdout": json.dumps({
         "interface_candidates": [{"id": 1, "file_name": "candidate.extxyz"}]})})
@@ -255,9 +263,9 @@ async def test_skill_candidate_cannot_bypass_independent_validation_without_cust
 
 
 @pytest.mark.asyncio
-async def test_read_only_verifier_preserves_validated_export_and_hash_requirement():
+async def test_read_only_verifier_preserves_validated_export_provenance():
     import json
-    guard = evidence()
+    guard = evidence(direct_builder=True)
     args = {"sandbox": "box", "script": "scripts/structure_inspect.py", "argv": ["validate_structure"]}
     report = {"passed": True, "file": "cnt.extxyz"}
     await invoke(guard, "run_skill_script", args, {"exit_code": 0, "stdout": json.dumps(report)})
@@ -281,7 +289,7 @@ async def test_read_only_verifier_preserves_validated_export_and_hash_requiremen
 @pytest.mark.asyncio
 async def test_output_file_write_invalidates_only_changed_receipts():
     import json
-    guard = evidence()
+    guard = evidence(direct_builder=True)
     raw = "saved coordinates"
     digest = hashlib.sha256(raw.encode()).hexdigest()
     args = {"sandbox": "box", "script": "scripts/structure_inspect.py", "argv": ["validate_structure"]}
@@ -294,8 +302,8 @@ async def test_output_file_write_invalidates_only_changed_receipts():
 
 
 @pytest.mark.asyncio
-async def test_exact_patch_tracks_new_script_hash_and_requires_execution():
-    guard = evidence()
+async def test_exact_patch_tracks_source_revision_and_requires_execution():
+    guard = evidence(direct_builder=True)
     write = {"sandbox": "box", "path": "build.py", "content": "print(1)"}
     await invoke(guard, "write_sandbox_text_file", write, {"written": 8})
     await invoke(guard, "execute_command", {"sandbox": "box", "argv": ["python3", "build.py"]}, {"exit_code": 1})
@@ -321,8 +329,8 @@ async def test_environment_metadata_survives_between_model_requests():
     assert len(stable) == 1 and '"numpy": "2.4.2"' in stable[0]
 
 
-def test_role_budgets_preserve_direct_builder_capacity():
-    for role, direct, expected in [("atom_sculptor", False, 4096), ("atom_sculptor", True, 65536), ("structure_builder", False, 65536)]:
+def test_inherited_output_limit_is_preserved_for_every_role():
+    for role, direct, expected in [("atom_sculptor", False, 65536), ("atom_sculptor", True, 65536), ("structure_builder", False, 65536)]:
         guard = RunEvidence(_ModelTrace(asyncio.Queue()), "Build a structure", direct_builder=direct)
         request = SimpleNamespace(contents=[], config=SimpleNamespace(max_output_tokens=None))
         guard.before_model(role, request, None, 65536)
@@ -364,7 +372,7 @@ async def test_real_adk_runner_preserves_history_and_ends_write_loop(monkeypatch
             declarations = [declaration for tool in request.config.tools for declaration in tool.function_declarations or []]
             execute = next(item for item in declarations if item.name == "execute_command")
             assert execute.parameters_json_schema["properties"]["wait_seconds"]["maximum"] == 60
-            if repeat_writes or steps in (1, 4):
+            if (repeat_writes and steps <= 4) or steps in (1, 4):
                 name = "write_sandbox_text_file"
                 args = {"sandbox": "box", "path": "build.py", "content": fixed if steps == 4 else source}
             elif steps in (2, 3, 5):
@@ -408,9 +416,9 @@ async def test_real_adk_runner_preserves_history_and_ends_write_loop(monkeypatch
                                                        SimpleNamespace(prompt=original))]
     if repeat_writes:
         events = await run()
-        assert events[-1].run_status == "failed" and "repeated overwrite" in events[-1].payload["error"]
-        assert len(invocations) == 2
-        assert steps == 4
+        assert events[-1].run_status == "succeeded"
+        assert [item[0] for item in invocations] == ["write"] * 4 + ["execute"]
+        assert steps == 6
     else:
         events = await run()
         assert events[-1].run_status == "succeeded"

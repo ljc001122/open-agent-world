@@ -39,8 +39,10 @@ async def test_restored_action_checks_readiness_then_retains_native_execution_ro
     actual = declarations(req)
     assert "read_modelling_source" not in actual
     assert expected <= actual
-    if state != "ready":
+    if state == "stopped":
         assert "run_modelling_step" not in actual and "execute_command" not in actual
+    elif state is None:
+        assert {"run_modelling_step", "execute_command", "inspect_sandbox"} <= actual
 
 
 @pytest.mark.asyncio
@@ -114,7 +116,7 @@ async def test_refinement_preserves_acceptance_and_executes_the_narrowed_action(
     Draft202012Validator(schema).validate(args)
     for field in ("reason", "next_experiment"):
         missing = {key: value for key, value in args.items() if key != field}
-        assert not Draft202012Validator(schema).is_valid(missing)
+        assert Draft202012Validator(schema).is_valid(missing)  # conditional requirements are checked by the host
         assert workflow_argument_error("advance_modelling_stage", missing)["error"]["missing_fields"] == [field]
     result = e.workflow.advance(e, **args)
     assert result["ok"] and result["action_refined"] and not result["stage_completed"] and not result["task_complete"]
@@ -134,7 +136,18 @@ async def test_refinement_preserves_acceptance_and_executes_the_narrowed_action(
     req = request({"advance_modelling_stage"})
     prepare(e, req)
     schema = req.config.tools[0].function_declarations[0].parameters_json_schema
-    assert "refine" not in schema["properties"]["stage"]["enum"]
+    assert "refine" in schema["properties"]["stage"]["enum"]
+    assert schema["properties"]["assumption_invalid"]["type"] == "boolean"
+
+    # A different pending action may be refined although step.py is retained.
+    e.workflow.schedule_experiment({**action(), "artifact": "next.py"}, origin="assessment")
+    req = request({"advance_modelling_stage"})
+    prepare(e, req)
+    schema = req.config.tools[0].function_declarations[0].parameters_json_schema
+    assert "refine" in schema["properties"]["stage"]["enum"]
+    refined = e.workflow.advance(e, "refine", reason="Measure only the next prerequisite",
+                                 next_experiment={**action(), "artifact": "narrow.py"})
+    assert refined["ok"] and refined["action_refined"] and ("box", "step.py") in e.scripts
 
 
 @pytest.mark.asyncio
@@ -189,3 +202,148 @@ async def test_method_diagnostics_are_preserved_without_becoming_acceptance_ids(
     restored = evidence()
     assert restored.restore_continuation(e.closeout_checkpoint("interrupted"), "source-run")
     assert restored.workflow.plan[0]["method_checks"] == proposed["stages"][0]["method_checks"]
+
+
+@pytest.mark.asyncio
+async def test_missing_consumer_input_can_schedule_and_execute_its_producer():
+    from test_measurement_handoffs import record, FRAME
+    payload = record(kind="diagnostic", artifacts=[{"path": "report.json", "units": "items",
+        "frame": FRAME, "components": {"records": 1}, "layout": {"format": "json"}}])
+    e, calls, run = await setup(stdout=payload)
+    await run()
+    assert e.workflow.assess_previous(e, prior(e))["ok"]
+    e.artifact_handoffs.clear()  # The consumer was scheduled before this input was registered.
+    consumer = {**action(), "input_paths": ["report.json"]}
+    e.workflow.schedule_experiment(consumer, origin="stage", evidence=e)
+    before = deepcopy(e.workflow.plan)
+    assert e.workflow.before_tool("structure_builder", "execute_command",
+        {"sandbox": "box", "argv": ["python3", "step.py"]}, e)["error"]["code"] == "subtask_inputs"
+    e.actions.sandbox_states["box"] = "ready"
+    advice, allowed = e.actions.next_action(e)
+    assert "stage='refine'" in advice and "advance_modelling_stage" in allowed
+    req = request({"advance_modelling_stage"}); prepare(e, req)
+    assert "refine" in req.config.tools[0].function_declarations[0].parameters_json_schema["properties"]["stage"]["enum"]
+    producer = {**action(), "artifact": "register.py", "input_paths": []}
+    selected = e.workflow.advance(e, "refine", sandbox="box", reason="Register the saved report first", next_experiment=producer)
+    assert selected["ok"] and e.workflow.plan == before
+    assert ("box", "step.py") in e.script_sources
+    assert selected["current_subtask"]["previous_action"]["input_paths"] == ["report.json"]
+    completed = await run(script_path="register.py", source="print('register saved report')")
+    assert completed["ok"] and completed["execution"]["exit_code"] == 0
+    assert ("box", "report.json") in e.artifact_handoffs
+    assert e.workflow.assess_previous(e, prior(e))["ok"]
+    assert e.workflow.validate_dependencies(consumer, e, "box") is None
+    assert e.workflow.validate_dependencies(consumer, e, "other-box")["error"]["code"] == "subtask_inputs"
+    assert e.workflow.plan == before and not e.workflow.checkpoints
+
+
+@pytest.mark.asyncio
+async def test_first_native_skill_is_available_without_a_custom_probe():
+    e = evidence(); configure(e)
+    req = request(NAMES)
+    prepare(e, req)
+    assert e.workflow.current == "unplanned"
+    assert e.workflow.snapshot(execution_focus=True)["remaining_stages"] == []
+    assert e.working_decision()["stage"] == "unplanned"
+    assert "run_skill_script" in declarations(req)
+    args = {"sandbox": "box", "skill": "builder", "script": "scripts/build.py", "argv": ["build"]}
+    result = await tool(e, "run_skill_script", args,
+        {"exit_code": 0, "command_id": "native-build", "stdout": json.dumps({"output_file": "initial.extxyz"})})
+    assert result["exit_code"] == 0 and e.workflow.plan is None
+    assert e.artifact_handoffs[("box", "initial.extxyz")]["command_id"] == "native-build"
+    assert e.artifact_handoffs[("box", "initial.extxyz")]["scientific_validation"] == "not_validated"
+    assert not e.workflow.checkpoints and not e.imports
+
+
+@pytest.mark.asyncio
+async def test_recent_failure_is_projected_without_reading_the_whole_tool_archive():
+    e, _, run = await setup(exit_code=1)
+    await run()
+    view = e.current_experiment(compact=True)
+    assert view["exit_code"] == 1 and view["script_version"] >= 1
+    assert "actual measurement" in view["execution_result"]
+    assert view["result_reference"]["arguments"]["operation_id"] == view["command_id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('signed', [False, True])
+async def test_recovered_refinement_keeps_next_request_focused_until_native_execution(signed):
+    from oaw_atomsculptor.model_recovery import _project_action
+    from google.genai import types
+    from types import SimpleNamespace
+    e, _, run = await setup()
+    e.actions.sandbox_states['box'] = 'ready'
+    assert e.claim_output_recovery('structure_builder')
+    assert e.workflow.advance(e, 'refine', reason='Only measure the missing input', next_experiment=action())['ok']
+    req = request({'advance_modelling_stage', 'run_modelling_step', 'read_skills', 'finish_task'})
+    req.contents = [types.Content(role='user', parts=[types.Part(text='Old speculative future derivation')])]
+    if signed:
+        req.contents.append(types.Content(role='model', parts=[types.Part(text='Signed history', thought_signature=b'sig')]))
+    prepare(e, req)
+    original = deepcopy(req)
+    focused = _project_action(req, e, 'structure_builder', SimpleNamespace(types=types), recovering_output=False)
+    assert req == original
+    names = {d.name for t in focused.config.tools for d in t.function_declarations}
+    assert 'run_modelling_step' in names and 'advance_modelling_stage' not in names
+    if signed:
+        assert focused.contents[:len(req.contents)] == req.contents
+        focus = focused.contents[-1].parts[0].text
+    else:
+        assert 'Old speculative future derivation' not in str(focused.contents)
+        focus = focused.contents[-1].parts[0].text
+        assert focused.config.system_instruction == req.config.system_instruction
+    assert 'HOST REFINED ACTION' in focus and 'step.py' in focus and 'stage_checks' in focus
+    assert e.workflow.pending_experiment['origin'] == 'refinement'
+    # Inspection alone cannot reset the focus or grant another retry.
+    assert e.output_recovery_used('structure_builder')
+    result = await run(source="print('one measurement')")
+    assert result['step']['state'] == 'finished'
+    assert not e.output_recovery_used('structure_builder')
+    prepare(e, next_req := request({'advance_modelling_stage', 'run_modelling_step', 'finish_task'}))
+    assert _project_action(next_req, e, 'structure_builder', SimpleNamespace(types=types), recovering_output=False) is next_req
+
+
+@pytest.mark.asyncio
+async def test_local_refinement_uses_the_same_optional_stage_scope_contract():
+    e, _, _ = await setup()
+    narrow = action()
+    narrow.pop('scope')
+    result = e.workflow.advance(e, 'refine', reason='Measure the next input', next_experiment=narrow)
+    assert result['ok'] and result['current_subtask']['scope'] == 'input_measurement'
+    conflict = e.workflow.advance(e, 'refine', reason='Explicit incompatible scope',
+        next_experiment={**narrow, 'scope':'candidate_work'})
+    assert conflict['error']['code'] == 'subtask_contract'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('recovering', [False, True])
+async def test_refined_focus_leaves_native_pending_collection_to_existing_waiters(recovering):
+    from oaw_atomsculptor.model_recovery import _project_action
+    from google.genai import types
+    from types import SimpleNamespace
+    e, _, _ = await setup()
+    e.actions.sandbox_states['box'] = 'ready'
+    assert e.claim_output_recovery('structure_builder')
+    assert e.workflow.advance(e, 'refine', reason='Measure one input', next_experiment=action())['ok']
+    e.pending['operation'] = {'sandbox':'box'}
+    req = request({'wait_sandbox_operation', 'finish_task'})
+    assert _project_action(req, e, 'structure_builder', SimpleNamespace(types=types), recovering_output=recovering) is req
+
+
+@pytest.mark.asyncio
+async def test_delivery_correction_refine_is_not_a_scientific_output_recovery_action():
+    from oaw_atomsculptor.model_recovery import _project_action
+    from google.genai import types
+    from types import SimpleNamespace
+    from test_optimization_paths import delivery_setup
+    e, _, _, _, _ = await delivery_setup()
+    e.steps.available = True
+    e.actions.sandbox_states['box'] = 'ready'
+    prepare(e, req := request({'advance_modelling_stage', 'run_delivery_step', 'finish_task'}))
+    projected = _project_action(req, e, 'structure_builder', SimpleNamespace(types=types), recovering_output=True)
+    assert projected.config.tools == req.config.tools
+    assert 'HOST PENDING ACTION RECOVERY' in str(projected.contents)
+    stage = next(d for tool in projected.config.tools for d in tool.function_declarations
+                 if d.name == 'advance_modelling_stage')
+    assert {"deliver", "refine"} <= set(stage.parameters_json_schema["properties"]["stage"]["enum"])
+    assert e.workflow.current == "deliver"

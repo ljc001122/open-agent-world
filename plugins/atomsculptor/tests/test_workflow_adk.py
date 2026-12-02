@@ -10,10 +10,10 @@ from google.genai import types
 
 from backend.agents.models import ScopedToolDefinition, ToolParameter
 from open_agent_world.plugin_api import AgentConfig, RuntimeModelConnection
-from oaw_atomsculptor.harness import HarnessStopped
 from oaw_atomsculptor.runtime import AtomSculptorRuntime
 from test_team_closeout import MemoryStore
 from test_workflow import PLAN, REQUEST, LOG_PLAN_PATH
+from oaw_atomsculptor.harness import HarnessStopped
 
 
 @pytest.mark.asyncio
@@ -195,18 +195,14 @@ async def test_real_adk_requires_plan_and_executes_all_stages_once(managed, obje
             else:
                 root_turns += 1
                 if root_turns == 1:
-                    name, args = "structure_builder", {"request": REQUEST}
-                elif root_turns == 2:
-                    assert "structure_builder" not in names
-                    assert any(p.text and p.text.startswith("HOST MODELLING ROUTE") for c in request.contents for p in c.parts)
                     name, args = "planner", {"request": REQUEST}
-                elif root_turns == 3:
+                elif root_turns == 2:
                     assert snapshot["modelling_workflow"]["plan"] == submitted_plan["stages"]
                     name, args = "structure_builder", {"request": REQUEST + "\nPlan: " + json.dumps(PLAN)}
-                elif review_plan and root_turns == 4:
+                elif review_plan and root_turns == 3:
                     assert snapshot["modelling_workflow"]["review_request"]["observations"]
                     name, args = "planner", {"request": REQUEST + "\nReview the host-observed contradiction."}
-                elif review_plan and root_turns == 5:
+                elif review_plan and root_turns == 4:
                     assert snapshot["modelling_workflow"]["plan_revision"] == 2
                     assert snapshot["modelling_workflow"]["review_request"] is None
                     name, args = "structure_builder", {"request": REQUEST + "\nResume with the reviewed plan."}
@@ -324,7 +320,7 @@ async def test_real_adk_requires_plan_and_executes_all_stages_once(managed, obje
             return
         assert recovered_request == disconnected_requests[0]
     assert events[-1].run_status == "succeeded"
-    assert (root_turns, planner_turns, builder_turns) == (4 + 2 * int(review_plan), 1 + int(review_plan),
+    assert (root_turns, planner_turns, builder_turns) == (3 + 2 * int(review_plan), 1 + int(review_plan),
                                                        15 + 2 * int(code_first) + 2 * int(review_plan) - 2 * int(composite_steps) - 2 * int(combined_assessment) - 3 * int(composite_delivery) + 2 * int(redundant_after_observe))
     expected_prefix = ["inspect_sandbox", "start_sandbox", "execute_command"] if code_first else []
     support_writes = [(name, args) for name, args in dispatched if name == "write_sandbox_text_file"
@@ -396,8 +392,9 @@ async def test_real_adk_consumes_producer_handoff_without_a_separate_model_round
 
 
 @pytest.mark.asyncio
-async def test_repeated_planner_bypass_stops_before_any_task_or_capability_dispatch():
+async def test_repeated_unavailable_builder_stops_without_native_capability_dispatch():
     calls = 0
+    dispatched = []
 
     class Fixture(BaseLlm):
         model: str = "openai/workflow-fixture"
@@ -412,6 +409,10 @@ async def test_repeated_planner_bypass_stops_before_any_task_or_capability_dispa
         async def list_tools(self, _):
             return []
 
+        async def invoke_tool(self, agent_id, capability, args):
+            dispatched.append((capability, args))
+            raise AssertionError("No native capability is authorized in this fixture")
+
     resolver = SimpleNamespace(
         resolve_runtime=lambda _: RuntimeModelConnection("openai", "workflow-fixture", "https://model.invalid", None),
         context_limits=lambda _: (32768, 2048))
@@ -423,9 +424,10 @@ async def test_repeated_planner_bypass_stops_before_any_task_or_capability_dispa
     async for e in runtime.execute(config, SimpleNamespace(run_id="fixture-run", context_id="fixture"),
         SimpleNamespace(prompt=REQUEST, task_prompt=REQUEST)):
         events.append(e)
-    assert events[-1].run_status == "failed" and "repeatedly bypassed" in events[-1].payload["error"]
-    assert calls == 2
-    assert not any(e.type.value == "tool_started" for e in events)
+    assert events[-1].run_status == "failed" and "unavailable tools after correction" in events[-1].payload["error"]
+    assert calls == 3  # initial request, action correction, unavailable-tool correction
+    assert dispatched == []
+    assert not any(e.type.value == "tool_started" and e.payload.get("name") in {"execute_command", "write_sandbox_text_file"} for e in events)
     assert runtime.active == {}
 
 
@@ -447,7 +449,7 @@ async def test_real_adk_latest_failure_is_bounded_and_missing_skill_stops_before
                 builder_turns += 1
                 if builder_turns in {2, 4, 5}:
                     if builder_turns == 5:
-                        assert set(names) == {"advance_modelling_stage", "finish_task"}
+                        assert set(names) == {"advance_modelling_stage", "run_modelling_step", "finish_task"}
                     yield LlmResponse(content=types.Content(role="model", parts=[types.Part(thought=True, text="Long topology derivation")]),
                         finish_reason="MAX_TOKENS")
                     return
@@ -560,3 +562,79 @@ async def test_actual_adk_can_close_manual_delivery_with_unique_native_target():
 async def test_actual_adk_observe_then_redundant_assessment_patch_delivers_once(managed, host_wait):
     await test_real_adk_requires_plan_and_executes_all_stages_once(managed, True, False, False, 81920, host_wait,
         composite_steps=True, redundant_after_observe=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("submit_on_retry", [True, False])
+async def test_adk_planner_review_recovers_text_or_persists_unfinished_handoff(tmp_path, submit_on_retry):
+    from backend.persistence.database import Database
+    from backend.plugins import create_builtin_registry
+    from backend.runs.store import RunStore
+    from backend.state import StateStore
+    from test_workflow import activate, evidence, execute, tool
+
+    run_evidence = evidence()
+    await activate(run_evidence)
+    await execute(run_evidence, "probe.py")
+    await tool(run_evidence, "finish_task", {"result": {"status": "needs_plan_review",
+        "reason": "Update the plan using the observed boundary counts."}}, "Task completed.")
+    assert run_evidence.workflow.review_request["script_path"] == "probe.py"
+    root_turns = planner_turns = 0
+
+    class Fixture(BaseLlm):
+        model: str = "openai/planner-handoff-fixture"
+
+        async def generate_content_async(self, request, stream=False):
+            nonlocal root_turns, planner_turns
+            text = [p.text for c in request.contents for p in c.parts if p.text]
+            names = [d.name for t in request.config.tools for d in t.function_declarations or []]
+            if "finish_task" in names:
+                planner_turns += 1
+                value = {"status": "planned", "plan_revision": 1,
+                         "stages": [{"id": "probe", "checks": ["Report the measured boundary counts"]}]}
+                if planner_turns == 2:
+                    assert any(t.startswith("HOST PLAN SUBMISSION REQUIRED") for t in text)
+                part = (types.Part(function_call=types.FunctionCall(id="commit-plan", name="finish_task", args={"result": value}))
+                        if planner_turns == 2 and submit_on_retry else types.Part(text=json.dumps(value)))
+            else:
+                root_turns += 1
+                if root_turns == 2:
+                    assert run_evidence.workflow.plan_revision == 2 and run_evidence.workflow.review_request is None
+                    part = types.Part(text=" ")  # Simulate a coordinator ending without a usable answer.
+                else:
+                    part = types.Part(function_call=types.FunctionCall(id="review-plan", name="planner", args={"request": REQUEST}))
+            yield LlmResponse(finish_reason="STOP", content=types.Content(role="model", parts=[part]))
+
+    class Provider:
+        async def list_tools(self, _):
+            return []
+
+    resolver = SimpleNamespace(
+        resolve_runtime=lambda _: RuntimeModelConnection("openai", "planner-handoff-fixture", "https://model.invalid", None),
+        context_limits=lambda _: (128000, 81920))
+    database = Database(tmp_path / "world.sqlite3")
+    try:
+        RunStore(database).create(run_id="fixture-run", agent_id="fixture", runtime_provider_id="atomsculptor.adk-team", caller_kind="user")
+        state = StateStore(database, create_builtin_registry())
+        runtime = AtomSculptorRuntime(Provider(), model_connection_resolver=resolver)
+        runtime.reasoning_store = state
+        runtime._model = lambda *_: Fixture()
+        config = AgentConfig("fixture", "Fixture")
+        await runtime.create_agent(config)
+        events = [event async for event in runtime._execute(config,
+            SimpleNamespace(run_id="fixture-run", context_id="fixture"),
+            SimpleNamespace(prompt=REQUEST, task_prompt=REQUEST), _evidence=run_evidence)]
+        assert planner_turns == 2 and root_turns == (2 if submit_on_retry else 1)
+        assert len([event for event in events if event.payload.get("reason") == "plan_submission_required"]) == 1
+        assert events[-1].run_status == "failed"
+        checkpoint = state.get(state.get_scope("run", "fixture-run"), "execution_checkpoint")
+        assert checkpoint["stage"] == "probe" and checkpoint["scripts"][0]["path"] == "probe.py"
+        if submit_on_retry:
+            assert checkpoint["plan_revision"] == 2 and checkpoint["plan"]["review_request"] is None
+            assert checkpoint["pending_handoff"]["last_role"] == "atom_sculptor"
+            assert "without a final response" in events[-1].payload["error"]
+        else:
+            assert checkpoint["plan_revision"] == 1 and checkpoint["plan"]["review_request"]["script_path"] == "probe.py"
+            assert "Planner did not submit finish_task" in events[-1].payload["error"]
+    finally:
+        database.close()

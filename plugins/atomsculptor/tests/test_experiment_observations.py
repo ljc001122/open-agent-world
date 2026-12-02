@@ -1,5 +1,4 @@
 """Structured experiment assessment uses receipts, not hard-coded geometry truth."""
-import json
 from types import SimpleNamespace as NS
 
 import pytest
@@ -8,6 +7,7 @@ from google.adk.models.llm_request import LlmRequest
 from oaw_atomsculptor.harness import RunEvidence, HarnessLimits
 from test_workflow import evidence, activate, tool, PLAN
 from test_execution_actions import request, prepare, declarations
+import json
 
 
 async def finished(e, *, code='print(0)', result=None):
@@ -46,7 +46,7 @@ async def test_contradiction_requires_existing_planner_review_then_new_execution
     assert assess(e, outcome='needs_plan_review')['ok']
     assert (await tool(e, 'write_sandbox_text_file', {'sandbox': 'box', 'path': 'build.py', 'content': 'print(8)'}, {}))['error']['code'] == 'plan_review_required'
     req = request(); prepare(e, req)
-    assert declarations(req) == {'finish_task'}
+    assert declarations(req) == {"finish_task", "advance_modelling_stage"}
     args = {'result': {'status': 'needs_plan_review', 'reason': 'Actual cross_bonds=0 contradicts direct-seam assumption',
                        'sandbox': 'box', 'script_path': 'build.py'}}
     assert await tool(e, 'finish_task', args, 'Task completed.') == 'Task completed.'
